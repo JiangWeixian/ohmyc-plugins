@@ -1,5 +1,16 @@
 # @ohmyc/timeline-plugin
 
+## 2.1.0
+
+### Minor Changes
+
+- 7f9fa71: Add a native Google Antigravity plugin that records sessions, turns, tools, and invoked Skills in OhMyC Timeline.
+
+### Patch Changes
+
+- f06bbbd: Include Antigravity input, output, and cached tokens in Timeline totals using the timestamps from its local transcript.
+- 901fba3: Record Skill invocations from Codex command completions, Cursor attachments, Grok Skill slash commands, and OpenCode v2 Skill tool calls.
+
 ## 2.0.0
 
 ### Major Changes
