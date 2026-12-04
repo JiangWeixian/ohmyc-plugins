@@ -7,6 +7,7 @@ export type Usage = {
   output: number
   cached: number
   status: Exclude<NonNullable<ParsedSessionData['tokenStatus']>, 'legacy'>
+  details?: NonNullable<ParsedSessionData['usageDetails']>
 }
 
 export type CollectorEvent = {

@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { eventKey } from '../../shared/collectors/identity'
 import { skillFromReadPaths } from '../../shared/collectors/skill'
-import type { CollectorEvent } from '../../shared/collectors/types'
+import type { CollectorEvent, Usage } from '../../shared/collectors/types'
 
 function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
@@ -17,6 +17,23 @@ function text(value: unknown): string | undefined {
 
 function isStepIndex(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+type UsageEvent = NonNullable<Usage['details']>['events'][number]
+
+function usageStep(step: Record<string, unknown>): UsageEvent | undefined {
+  const occurredAt = Date.parse(text(step.created_at) ?? '')
+  const { step_index: index, input_tokens: input, output_tokens: output, cache_read_tokens: cached } = step
+  if (!Number.isFinite(occurredAt) || occurredAt < 0
+    || !isStepIndex(index) || !isStepIndex(input) || !isStepIndex(output) || !isStepIndex(cached)) return undefined
+  return {
+    eventKey: `step:${index}`,
+    occurredAt,
+    tokensInput: input,
+    tokensOutput: output,
+    tokensCached: cached,
+    model: text(step.model) ?? null,
+  }
 }
 
 function promptDetails(content: string): { prompt: string, skills?: string[] } {
@@ -67,11 +84,24 @@ export async function parseAntigravityHook(input: unknown, observedAt: number): 
   if (!path.isAbsolute(transcriptPath)) return []
   const raw = await readFile(transcriptPath, 'utf8').catch(() => '')
   const events: CollectorEvent[] = []
+  const usageEvents = new Map<string, UsageEvent>()
+  let partial = false
   for (const line of raw.split('\n')) {
     if (!line.trim()) continue
     let step: Record<string, unknown> | undefined
-    try { step = object(JSON.parse(line)) } catch { continue }
-    if (step?.type !== 'USER_INPUT' || step.source !== 'USER_EXPLICIT' || step.status !== 'DONE') continue
+    try { step = object(JSON.parse(line)) } catch {
+      partial = true
+      continue
+    }
+    if (step?.status !== 'DONE') continue
+    if ((step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL')
+      || (step.type === 'CHECKPOINT' && step.source === 'SYSTEM')) {
+      const usage = usageStep(step)
+      if (usage) usageEvents.set(usage.eventKey, usage)
+      else partial = true
+      continue
+    }
+    if (step.type !== 'USER_INPUT' || step.source !== 'USER_EXPLICIT') continue
     const content = text(step.content)
     if (!content || !isStepIndex(step.step_index)) continue
     const { prompt, skills } = promptDetails(content)
@@ -87,9 +117,19 @@ export async function parseAntigravityHook(input: unknown, observedAt: number): 
   }
   const last = events.at(-1)
   if (!last) return []
+  const details = [...usageEvents.values()]
+  const status = partial ? 'partial' : 'complete'
+  const usage: Usage | undefined = details.length ? {
+    input: details.reduce((sum, row) => sum + row.tokensInput, 0),
+    output: details.reduce((sum, row) => sum + row.tokensOutput, 0),
+    cached: details.reduce((sum, row) => sum + row.tokensCached, 0),
+    status,
+    details: { events: details, status },
+  } : undefined
   events.push(makeEvent({
     turnId: last.turnId,
     confirmsTurn: true,
+    ...(usage ? { usage } : {}),
     transcriptPath,
     fileSize: Buffer.byteLength(raw),
   }))

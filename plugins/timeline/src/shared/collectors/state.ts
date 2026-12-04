@@ -14,6 +14,14 @@ function object(value: unknown): Record<string, unknown> | undefined {
     ? value as Record<string, unknown> : undefined
 }
 
+function usageEvent(value: unknown): boolean {
+  const event = object(value)
+  return !!event && typeof event.eventKey === 'string' && !!event.eventKey
+    && [event.occurredAt, event.tokensInput, event.tokensOutput, event.tokensCached]
+      .every(value => number(value) && Number.isSafeInteger(value))
+    && (event.model === null || typeof event.model === 'string')
+}
+
 function number(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
 }
@@ -43,6 +51,11 @@ export function validEvent(value: unknown, key: string, id: string): value is Co
     const usage = object(data.usage)
     if (!usage || ![usage.input, usage.output, usage.cached].every(number)
       || !['complete', 'partial', 'unavailable'].includes(String(usage.status))) return false
+    if (usage.details !== undefined) {
+      const details = object(usage.details)
+      if (!details || details.status !== usage.status
+        || !Array.isArray(details.events) || !details.events.every(usageEvent)) return false
+    }
   }
   return true
 }

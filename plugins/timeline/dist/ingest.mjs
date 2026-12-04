@@ -2492,7 +2492,7 @@ async function hydrateKimi(events, home) {
 import { readFile as readFile5 } from "fs/promises";
 import os3 from "os";
 import path8 from "path";
-function object10(value) {
+function object11(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
 }
 function text6(value) {
@@ -2500,6 +2500,19 @@ function text6(value) {
 }
 function isStepIndex(value) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+function usageStep(step) {
+  const occurredAt = Date.parse(text6(step.created_at) ?? "");
+  const { step_index: index, input_tokens: input, output_tokens: output, cache_read_tokens: cached } = step;
+  if (!Number.isFinite(occurredAt) || occurredAt < 0 || !isStepIndex(index) || !isStepIndex(input) || !isStepIndex(output) || !isStepIndex(cached)) return void 0;
+  return {
+    eventKey: `step:${index}`,
+    occurredAt,
+    tokensInput: input,
+    tokensOutput: output,
+    tokensCached: cached,
+    model: text6(step.model) ?? null
+  };
 }
 function promptDetails(content) {
   const request = /^<USER_REQUEST>\r?\n([\s\S]*?)\r?\n<\/USER_REQUEST>/.exec(content);
@@ -2511,7 +2524,7 @@ function promptDetails(content) {
   return { prompt: request[1], ...skills.length ? { skills } : {} };
 }
 async function parseAntigravityHook(input, observedAt) {
-  const hook = object10(input);
+  const hook = object11(input);
   const nativeSessionId = text6(hook?.conversationId);
   if (!hook || !nativeSessionId) return [];
   const workspace = Array.isArray(hook.workspacePaths) ? hook.workspacePaths.find(text6) : void 0;
@@ -2527,10 +2540,10 @@ async function parseAntigravityHook(input, observedAt) {
     return { ...event3, eventId: eventKey(event3), observedAt };
   };
   if (hook.hookEventName === "PostToolUse") {
-    const call = object10(hook.toolCall);
+    const call = object11(hook.toolCall);
     const name = text6(call?.name);
     if (!name || !isStepIndex(hook.stepIdx)) return [];
-    const args = object10(call?.args);
+    const args = object11(call?.args);
     const file = name === "read_file" ? args?.Path : name === "view_file" && args?.IsSkillFile === true ? args.AbsolutePath : void 0;
     const skill = text6(hook.error) ? void 0 : skillFromReadPaths(file, file);
     return [makeEvent({ tool: { id: String(hook.stepIdx), name, skill } })];
@@ -2542,15 +2555,25 @@ async function parseAntigravityHook(input, observedAt) {
   if (!path8.isAbsolute(transcriptPath)) return [];
   const raw = await readFile5(transcriptPath, "utf8").catch(() => "");
   const events = [];
+  const usageEvents = /* @__PURE__ */ new Map();
+  let partial = false;
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
     let step;
     try {
-      step = object10(JSON.parse(line));
+      step = object11(JSON.parse(line));
     } catch {
+      partial = true;
       continue;
     }
-    if (step?.type !== "USER_INPUT" || step.source !== "USER_EXPLICIT" || step.status !== "DONE") continue;
+    if (step?.status !== "DONE") continue;
+    if (step.type === "PLANNER_RESPONSE" && step.source === "MODEL" || step.type === "CHECKPOINT" && step.source === "SYSTEM") {
+      const usage2 = usageStep(step);
+      if (usage2) usageEvents.set(usage2.eventKey, usage2);
+      else partial = true;
+      continue;
+    }
+    if (step.type !== "USER_INPUT" || step.source !== "USER_EXPLICIT") continue;
     const content = text6(step.content);
     if (!content || !isStepIndex(step.step_index)) continue;
     const { prompt, skills } = promptDetails(content);
@@ -2566,9 +2589,19 @@ async function parseAntigravityHook(input, observedAt) {
   }
   const last = events.at(-1);
   if (!last) return [];
+  const details = [...usageEvents.values()];
+  const status = partial ? "partial" : "complete";
+  const usage = details.length ? {
+    input: details.reduce((sum, row) => sum + row.tokensInput, 0),
+    output: details.reduce((sum, row) => sum + row.tokensOutput, 0),
+    cached: details.reduce((sum, row) => sum + row.tokensCached, 0),
+    status,
+    details: { events: details, status }
+  } : void 0;
   events.push(makeEvent({
     turnId: last.turnId,
     confirmsTurn: true,
+    ...usage ? { usage } : {},
     transcriptPath,
     fileSize: Buffer.byteLength(raw)
   }));
@@ -2588,14 +2621,18 @@ function hostOf(key) {
   const host = key.slice(0, separator);
   return separator > 0 && separator < key.length - 1 && HOSTS.includes(host) ? host : void 0;
 }
-function object11(value) {
+function object12(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+}
+function usageEvent(value) {
+  const event3 = object12(value);
+  return !!event3 && typeof event3.eventKey === "string" && !!event3.eventKey && [event3.occurredAt, event3.tokensInput, event3.tokensOutput, event3.tokensCached].every((value2) => number(value2) && Number.isSafeInteger(value2)) && (event3.model === null || typeof event3.model === "string");
 }
 function number(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
 function validEvent(value, key, id) {
-  const data = object11(value);
+  const data = object12(value);
   if (!data || data.version !== 1 || !hostOf(key) || data.agent !== hostOf(key) || typeof data.nativeSessionId !== "string" || `${data.agent}:${data.nativeSessionId}` !== key || data.eventId !== id || !HEX_HASH.test(id) || !number(data.observedAt)) return false;
   for (const field of ["sourceSessionId", "resolvesEventId", "turnId", "prompt", "project", "model", "title", "transcriptPath"]) {
     if (data[field] !== void 0 && typeof data[field] !== "string") return false;
@@ -2608,12 +2645,16 @@ function validEvent(value, key, id) {
   }
   if (data.skills !== void 0 && (!Array.isArray(data.skills) || !data.skills.every((skill) => typeof skill === "string"))) return false;
   if (data.tool !== void 0) {
-    const tool = object11(data.tool);
+    const tool = object12(data.tool);
     if (!tool || typeof tool.id !== "string" || !tool.id || typeof tool.name !== "string" || !tool.name || tool.skill !== void 0 && typeof tool.skill !== "string") return false;
   }
   if (data.usage !== void 0) {
-    const usage = object11(data.usage);
+    const usage = object12(data.usage);
     if (!usage || ![usage.input, usage.output, usage.cached].every(number) || !["complete", "partial", "unavailable"].includes(String(usage.status))) return false;
+    if (usage.details !== void 0) {
+      const details = object12(usage.details);
+      if (!details || details.status !== usage.status || !Array.isArray(details.events) || !details.events.every(usageEvent)) return false;
+    }
   }
   return true;
 }
@@ -2623,11 +2664,11 @@ var UnsupportedCollectorStateError = class extends Error {
   }
 };
 function parseState(raw, key) {
-  const state = object11(JSON.parse(raw));
+  const state = object12(JSON.parse(raw));
   if (state && (typeof state.version === "number" && state.version > 1 || typeof state.agent === "string" && !HOSTS.includes(state.agent))) {
     throw new UnsupportedCollectorStateError();
   }
-  const events = object11(state?.events);
+  const events = object12(state?.events);
   if (!state || state.version !== 1 || !hostOf(key) || state.agent !== hostOf(key) || typeof state.nativeSessionId !== "string" || `${state.agent}:${state.nativeSessionId}` !== key || !events || !Object.entries(events).every(([id, event3]) => validEvent(event3, key, id))) {
     throw new Error("invalid collector state");
   }
@@ -2663,6 +2704,9 @@ function reduceEvents(state, events) {
     const prior = next.events[event3.eventId];
     if (!prior || event3.observedAt < prior.observedAt) next.events[event3.eventId] = event3;
   }
+  const snapshots = Object.values(next.events).filter((event3) => event3.usage?.details);
+  snapshots.sort((a, b) => b.observedAt - a.observedAt || b.eventId.localeCompare(a.eventId));
+  for (const snapshot of snapshots.slice(1)) delete next.events[snapshot.eventId];
   return next;
 }
 function toSnapshot(state) {
@@ -2741,6 +2785,7 @@ function toSnapshot(state) {
     tokensOutput: usage?.output ?? 0,
     tokensCached: usage?.cached ?? 0,
     tokenStatus: usage?.status ?? "unavailable",
+    ...usage?.details ? { usageDetails: usage.details } : {},
     summary,
     summarySource: title || !firstPrompt ? "auto" : "first_message",
     transcriptPath: latestText((event3) => event3.transcriptPath) ?? `${state.agent}://${state.nativeSessionId}`,

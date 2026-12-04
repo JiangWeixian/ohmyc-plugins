@@ -287,6 +287,63 @@ describe('dist/ingest.mjs (node entry)', () => {
     ).get('grok:g1', 'read_file'))).toEqual({ call_count: 1 })
   })
 
+  it('records Antigravity usage at the native step time across repeated Stop hooks', () => {
+    const started = '2026-11-29T15:59:00Z'
+    const responded = '2026-11-29T16:01:00Z'
+    const prompt = {
+      type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE',
+      step_index: 0, created_at: started, content: 'Test prompt',
+    }
+    const planner = {
+      type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE',
+      step_index: 1, created_at: responded, model: 'gemini',
+      input_tokens: 12, output_tokens: 4, cache_read_tokens: 30,
+    }
+    const checkpoint = {
+      type: 'CHECKPOINT', source: 'SYSTEM', status: 'DONE',
+      step_index: 2, created_at: '2026-11-29T16:02:00Z',
+      input_tokens: 2, output_tokens: 11, cache_read_tokens: 5,
+    }
+    const writeTranscript = (...rows: object[]) => writeFileSync(
+      transcriptPath, rows.map(row => JSON.stringify(row)).join('\n') + '\n',
+    )
+    const ingest = () => {
+      const result = run(['--hook', 'antigravity'], JSON.stringify({
+        hookEventName: 'Stop', conversationId: 'agy-test', transcriptPath,
+      }))
+      expect(result.status, result.stderr).toBe(0)
+      expect(JSON.parse(result.stdout)).toEqual({})
+    }
+    const stats = () => readDb(db => ({
+      session: db.prepare('SELECT started_at, tokens_input, tokens_output, tokens_cached, token_status FROM sessions').get(),
+      events: db.prepare('SELECT event_key, occurred_at, tokens_input, tokens_output, tokens_cached, model FROM token_usage_events ORDER BY event_key').all(),
+    }))
+    writeTranscript(prompt, planner)
+    ingest()
+    writeTranscript(prompt, planner, checkpoint, { ...planner, status: 'ERROR', step_index: 3 })
+    ingest()
+    ingest()
+    expect(stats()).toEqual({
+      session: {
+        started_at: Date.parse(started), tokens_input: 14, tokens_output: 15, tokens_cached: 35, token_status: 'complete',
+      },
+      events: [
+        {
+          event_key: 'step:1', occurred_at: Date.parse(responded),
+          tokens_input: 12, tokens_output: 4, tokens_cached: 30, model: 'gemini',
+        },
+        {
+          event_key: 'step:2', occurred_at: Date.parse(checkpoint.created_at),
+          tokens_input: 2, tokens_output: 11, tokens_cached: 5, model: null,
+        },
+      ],
+    })
+    writeTranscript(prompt, planner, checkpoint, { ...planner, step_index: 3, input_tokens: -1 })
+    ingest()
+    expect(stats()).toMatchObject({ session: { token_status: 'partial', tokens_input: 14 } })
+    expect(stats().events).toHaveLength(2)
+  })
+
   it('replays pending collector events', () => {
     const result = run(['--replay-pending'])
 
