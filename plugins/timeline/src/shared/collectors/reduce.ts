@@ -40,6 +40,9 @@ export function reduceEvents(
     const prior = next.events[event.eventId]
     if (!prior || event.observedAt < prior.observedAt) next.events[event.eventId] = event
   }
+  const snapshots = Object.values(next.events).filter(event => event.usage?.details)
+  snapshots.sort((a, b) => b.observedAt - a.observedAt || b.eventId.localeCompare(a.eventId))
+  for (const snapshot of snapshots.slice(1)) delete next.events[snapshot.eventId]
   return next
 }
 
@@ -137,6 +140,7 @@ export function toSnapshot(state: CollectorState): ParsedSessionData | null {
     tokensOutput: usage?.output ?? 0,
     tokensCached: usage?.cached ?? 0,
     tokenStatus: usage?.status ?? 'unavailable',
+    ...(usage?.details ? { usageDetails: usage.details } : {}),
     summary,
     summarySource: title || !firstPrompt ? 'auto' : 'first_message',
     transcriptPath: latestText(event => event.transcriptPath) ?? `${state.agent}://${state.nativeSessionId}`,

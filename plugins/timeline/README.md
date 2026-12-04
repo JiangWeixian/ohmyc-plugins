@@ -35,7 +35,7 @@ are tested versions, not claimed minimum versions.
 - Bun 1.3.x when building from source or running the development test suite.
 - `jq` is optional. Hook scripts use it for a faster transcript parse and fall back to Node when it is unavailable.
 - One supported host: Claude Code, Codex, Cursor CLI, Grok Build, Kimi Code CLI, ZCode, OpenCode, or Antigravity.
-- Cursor, ZCode, and Antigravity record token status as unavailable; Grok records complete or partial
+- Cursor and ZCode record token status as unavailable; Grok records complete or partial
   usage only when its validated session usage file provides it. This integration
   preserves the existing OhMyC UI; numeric displays may show zero for unavailable
   usage. The stored token status distinguishes it from measured zero.
@@ -237,7 +237,9 @@ all workspaces. Start a new conversation after installing.
 
 Timeline records Antigravity project, model, user turns, tool calls, and invoked
 Skills. Skill collection uses explicit slash command metadata and successful
-`SKILL.md` reads. Token usage is recorded as unavailable.
+`SKILL.md` reads. Timeline also reads input, output, and cache read counts
+from completed model and checkpoint steps in the transcript. Usage is assigned
+to the time of each step.
 
 See the [Antigravity plugin docs](https://antigravity.google/docs/plugins) and
 [hook docs](https://antigravity.google/docs/hooks).
