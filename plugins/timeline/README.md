@@ -61,6 +61,12 @@ Claude Code installs plugins from marketplaces. Add this repository's marketplac
 /plugin install timeline@ohmyc
 ```
 
+With the OhMyC desktop assistant enabled, the interactive Claude Code hooks
+also report finished turns and tool permission prompts locally. Permission
+decisions stay in Claude Code. Version 2.1.335 or later provides the native
+`Interrupt` hook. To return to an exact session from the assistant, run Claude
+Code in tmux with `set -g focus-events on`.
+
 Official Claude Code plugin docs: <https://code.claude.com/docs/en/discover-plugins>
 
 ### Codex
