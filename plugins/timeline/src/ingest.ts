@@ -19,6 +19,7 @@ import { parseZcodeHook } from './agents/zcode/hooks'
 import { parseKimiHook } from './agents/kimi/hooks'
 import { hydrateKimi } from './agents/kimi/session'
 import { parseAntigravityHook } from './agents/antigravity/hooks'
+import { reportAntigravityTurn } from './agents/antigravity/assistant'
 import { detectHost } from './shared/collectors/identity'
 import { ingestEvents, replayPending } from './shared/collectors/ingest-event'
 import type { CollectorEvent, Host } from './shared/collectors/types'
@@ -191,6 +192,9 @@ async function runHookMode(requestedHost: string): Promise<void> {
     ? detectHost(input, process.env)
     : requestedHost as Host
   if (!host) fail('unable to detect native hook host')
+  const assistant = host === 'antigravity'
+    ? reportAntigravityTurn(input, collectorHome(), Date.now()).catch(() => undefined)
+    : undefined
   const events = await parseHook(host, input)
   if (events.length > 0) {
     await withCollectorWriter(async write => {
@@ -199,7 +203,10 @@ async function runHookMode(requestedHost: string): Promise<void> {
   } else if (host !== 'antigravity') {
     fail(`invalid ${host} hook payload`)
   }
-  if (host === 'antigravity') process.stdout.write('{}\n')
+  if (host === 'antigravity') {
+    await assistant
+    process.stdout.write('{}\n')
+  }
 }
 
 async function runReplayMode(): Promise<void> {

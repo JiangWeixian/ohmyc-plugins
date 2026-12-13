@@ -5,7 +5,7 @@ import { eventKey } from '../../shared/collectors/identity'
 import { skillFromReadPaths } from '../../shared/collectors/skill'
 import type { CollectorEvent, Usage } from '../../shared/collectors/types'
 
-function object(value: unknown): Record<string, unknown> | undefined {
+export function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? value as Record<string, unknown>
     : undefined
@@ -15,7 +15,7 @@ function text(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value : undefined
 }
 
-function isStepIndex(value: unknown): value is number {
+export function isStepIndex(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 }
 
@@ -36,7 +36,7 @@ function usageStep(step: Record<string, unknown>): UsageEvent | undefined {
   }
 }
 
-function promptDetails(content: string): { prompt: string, skills?: string[] } {
+export function promptDetails(content: string): { prompt: string, skills?: string[] } {
   const request = /^<USER_REQUEST>\r?\n([\s\S]*?)\r?\n<\/USER_REQUEST>/.exec(content)
   if (!request) return { prompt: content }
   const metadata = /^\r?\n<ADDITIONAL_METADATA>\r?\n([\s\S]*?)\r?\n<\/ADDITIONAL_METADATA>/.exec(content.slice(request[0].length))

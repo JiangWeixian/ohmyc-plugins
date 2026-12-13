@@ -253,6 +253,15 @@ Skills. Skill collection uses explicit slash command metadata and successful
 from completed model and checkpoint steps in the transcript. Usage is assigned
 to the time of each step.
 
+On Antigravity Desktop 2.38 or later, the Timeline plugin also sends live
+main-conversation turn starts and results to the OhMyC assistant through
+`$OHMYC_HOME/assistant-events.sock`. The hook pairs a fresh, explicit
+user prompt with the host's final idle Stop and reports replies, failures, or
+cancellations. If another configured Stop hook can continue execution,
+Timeline skips assistant notices for that conversation. Timeline keeps
+archiving statistics when the assistant is offline. Antigravity's hooks do
+not expose a paired approval request and resolution.
+
 See the [Antigravity plugin docs](https://antigravity.google/docs/plugins) and
 [hook docs](https://antigravity.google/docs/hooks).
 
