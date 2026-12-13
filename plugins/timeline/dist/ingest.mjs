@@ -1358,8 +1358,8 @@ var CAC = class extends EventEmitter {
 var cac = (name = "") => new CAC(name);
 
 // src/ingest.ts
-import os4 from "os";
-import path11 from "path";
+import os5 from "os";
+import path13 from "path";
 
 // src/agents/codex/skill.ts
 import { readFileSync as readFileSync2 } from "fs";
@@ -2608,10 +2608,308 @@ async function parseAntigravityHook(input, observedAt) {
   return events;
 }
 
-// src/shared/collectors/journal.ts
-import { createHash as createHash3, randomUUID } from "crypto";
-import { link, mkdir, open, readdir as readdir2, readFile as readFile6, rename, unlink } from "fs/promises";
+// src/agents/antigravity/assistant.ts
+import { randomUUID as randomUUID2 } from "crypto";
+import { constants } from "fs";
+import { lstat, mkdir as mkdir2, open, readdir as readdir2, readFile as readFile7, realpath as realpath2, rename, unlink as unlink2, writeFile as writeFile2 } from "fs/promises";
+import { createConnection } from "net";
+import os4 from "os";
+import path11 from "path";
+import { setTimeout as delay2 } from "timers/promises";
+import { fileURLToPath } from "url";
+
+// hooks/assistant/wire.mjs
+import { homedir } from "os";
 import path9 from "path";
+function assistantSocketPath(home = process.env.OHMYC_HOME) {
+  return path9.join(home || path9.join(homedir(), ".config", "ohmyc"), "assistant-events.sock");
+}
+function encodeAssistantFrame(event3) {
+  return JSON.stringify({ ...event3, v: 1 }) + "\n";
+}
+
+// src/shared/collectors/lock.ts
+import { createHash as createHash3, randomUUID } from "crypto";
+import { link, mkdir, readFile as readFile6, unlink, writeFile } from "fs/promises";
+import path10 from "path";
+import { setTimeout as delay } from "timers/promises";
+function lockPath(home, key) {
+  return path10.join(home, "collectors", createHash3("sha256").update(key).digest("hex"), "lock");
+}
+async function readLock(filePath) {
+  let raw;
+  try {
+    raw = await readFile6(filePath, "utf8");
+  } catch (error) {
+    return error.code === "ENOENT" ? { status: "missing" } : { status: "malformed" };
+  }
+  try {
+    const value = JSON.parse(raw);
+    if (Number.isInteger(value.pid) && value.pid > 0 && typeof value.token === "string") {
+      return { status: "record", record: value };
+    }
+  } catch {
+  }
+  return { status: "malformed" };
+}
+function isDead(pid) {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return error.code === "ESRCH";
+  }
+}
+async function releaseLock(filePath, token) {
+  const current = await readLock(filePath);
+  if (current.status === "record" && current.record.token === token && current.record.pid === process.pid) {
+    await unlink(filePath).catch((error) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+  }
+}
+async function acquireLock(filePath, deadline, depth = 0) {
+  if (depth > 16) return null;
+  const token = randomUUID();
+  const temporary = `${filePath}.${token}.tmp`;
+  while (true) {
+    let linked = false;
+    try {
+      await writeFile(temporary, JSON.stringify({ pid: process.pid, token }), { mode: 384 });
+      await link(temporary, filePath);
+      linked = true;
+    } catch (error) {
+      await unlink(temporary).catch((unlinkError) => {
+        if (unlinkError.code !== "ENOENT") throw unlinkError;
+      });
+      if (error.code !== "EEXIST") throw error;
+    }
+    if (linked) {
+      await unlink(temporary).catch((unlinkError) => {
+        if (unlinkError.code !== "ENOENT") throw unlinkError;
+      });
+      const current = await readLock(filePath);
+      if (current.status === "record" && current.record.token === token && current.record.pid === process.pid) {
+        return token;
+      }
+      if (Date.now() >= deadline) return null;
+      continue;
+    }
+    const existing = await readLock(filePath);
+    if (existing.status === "missing") {
+      if (Date.now() >= deadline) return null;
+      continue;
+    }
+    if (existing.status === "malformed") {
+      console.warn(`[timeline] preserving malformed session lock ${filePath}`);
+      return null;
+    }
+    if (isDead(existing.record.pid)) {
+      const guardPath = `${filePath}.reclaim`;
+      const guardToken = await acquireLock(guardPath, deadline, depth + 1);
+      if (guardToken) {
+        try {
+          const guard = await readLock(guardPath);
+          const current = await readLock(filePath);
+          if (guard.status === "record" && guard.record.token === guardToken && guard.record.pid === process.pid && current.status === "record" && current.record.token === existing.record.token && current.record.pid === existing.record.pid && isDead(current.record.pid)) {
+            await unlink(filePath).catch((error) => {
+              if (error.code !== "ENOENT") throw error;
+            });
+          }
+        } finally {
+          await releaseLock(guardPath, guardToken);
+        }
+        continue;
+      }
+    }
+    if (Date.now() >= deadline) return null;
+    await delay(20);
+  }
+}
+async function withSessionLock(home, key, action, waitMs = 300) {
+  const filePath = lockPath(home, key);
+  await mkdir(path10.dirname(filePath), { recursive: true, mode: 448 });
+  const token = await acquireLock(filePath, Date.now() + waitMs);
+  if (!token) return { acquired: false };
+  try {
+    return { acquired: true, value: await action() };
+  } finally {
+    await releaseLock(filePath, token);
+  }
+}
+
+// src/agents/antigravity/assistant.ts
+var UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+var PROMPT_WINDOW_MS = 12e4;
+var TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024;
+var TIMELINE_HOOKS = fileURLToPath(new URL("../hooks.json", import.meta.url));
+var TIMELINE_COMMAND = "node --no-warnings ./dist/ingest.mjs --hook antigravity";
+function stopOutcome(hook) {
+  if (hook.fullyIdle !== true || !isStepIndex(hook.executionNum)) return;
+  switch (hook.terminationReason) {
+    case "NO_TOOL_CALL":
+      return hook.error === void 0 || hook.error === "" ? "replied" : void 0;
+    case "ERROR":
+    case "MAX_INVOCATIONS":
+    case "MAX_FORCED_INVOCATIONS":
+    case "MAX_TOKEN_BUDGET_EXCEEDED":
+      return "failed";
+    case "USER_CANCELED":
+      return "interrupted";
+  }
+}
+async function latestPrompt(transcript) {
+  const file = await open(transcript, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    if (!info.isFile()) return;
+    const { size } = info;
+    const offset = Math.max(0, size - TRANSCRIPT_TAIL_BYTES);
+    const bytes = Buffer.alloc(size - offset);
+    const { bytesRead } = await file.read(bytes, 0, bytes.length, offset);
+    const lines = bytes.subarray(0, bytesRead).toString("utf8").split("\n");
+    if (offset > 0) lines.shift();
+    let hasResponse = false;
+    for (const line of lines.reverse()) {
+      if (!line.trim()) continue;
+      const step = object11(JSON.parse(line));
+      if (step?.status !== "DONE") continue;
+      if (step.type === "PLANNER_RESPONSE" && step.source === "MODEL") hasResponse = true;
+      if (step.type !== "USER_INPUT" || step.source !== "USER_EXPLICIT") continue;
+      if (!isStepIndex(step.step_index) || typeof step.created_at !== "string" || typeof step.content !== "string") return;
+      const hostStartedAtMs = Date.parse(step.created_at);
+      if (!isStepIndex(hostStartedAtMs)) return;
+      return {
+        order: { hostStartedAtMs, turnId: `step:${String(step.step_index).padStart(16, "0")}` },
+        prompt: promptDetails(step.content).prompt.trim(),
+        hasResponse
+      };
+    }
+  } finally {
+    await file.close();
+  }
+}
+async function readOptional(file) {
+  return readFile7(file, "utf8").catch((error) => {
+    if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+  });
+}
+async function hasOtherStop(hook) {
+  const workspaces = Array.isArray(hook.workspacePaths) ? hook.workspacePaths : [];
+  const configRoots = /* @__PURE__ */ new Set([
+    path11.join(os4.homedir(), ".gemini", "config"),
+    ...[hook.cwd, ...workspaces].filter((cwd) => typeof cwd === "string" && path11.isAbsolute(cwd)).map((cwd) => path11.join(cwd, ".agents"))
+  ]);
+  const hookFiles = [];
+  for (const config of configRoots) {
+    const plugins = path11.join(config, "plugins");
+    const entries = await readdir2(plugins).catch((error) => {
+      if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
+      return [];
+    });
+    hookFiles.push(path11.join(config, "hooks.json"), ...entries.map((name) => path11.join(plugins, name, "hooks.json")));
+  }
+  for (const file of hookFiles) {
+    const raw = await readOptional(file);
+    if (raw === void 0) continue;
+    const groups = object11(JSON.parse(raw));
+    if (!groups) return true;
+    for (const [name, value] of Object.entries(groups)) {
+      const group = object11(value);
+      if (!group || group.enabled === false || !Array.isArray(group.Stop) || !group.Stop.length) continue;
+      if (name === "ohmyc-timeline" && group.Stop.length === 1 && object11(group.Stop[0])?.command === TIMELINE_COMMAND && await realpath2(file) === await realpath2(TIMELINE_HOOKS)) continue;
+      return true;
+    }
+  }
+  return false;
+}
+async function loadState(file) {
+  const raw = await readOptional(file);
+  if (raw === void 0) return;
+  const value = object11(JSON.parse(raw));
+  if (!isStepIndex(value?.hostStartedAtMs) || typeof value.turnId !== "string" || value.phase !== "started" && value.phase !== "finished") return;
+  return { hostStartedAtMs: value.hostStartedAtMs, turnId: value.turnId, phase: value.phase };
+}
+async function saveState(file, state) {
+  await mkdir2(path11.dirname(file), { recursive: true, mode: 448 });
+  const temporary = `${file}.${randomUUID2()}`;
+  try {
+    await writeFile2(temporary, JSON.stringify(state), { mode: 384, flag: "wx" });
+    await rename(temporary, file);
+  } finally {
+    await unlink2(temporary).catch(() => void 0);
+  }
+}
+function send(socketPath, frame) {
+  return new Promise((resolve) => {
+    const socket = createConnection(socketPath);
+    const timeout = setTimeout(() => socket.destroy(), 150);
+    socket.once("connect", () => socket.end(encodeAssistantFrame(frame)));
+    socket.once("error", () => socket.destroy());
+    socket.once("close", () => {
+      clearTimeout(timeout);
+      resolve();
+    });
+  });
+}
+async function reportAntigravityTurn(input, home, observedAt) {
+  const hook = object11(input);
+  if (!hook || typeof hook.conversationId !== "string" || typeof hook.rootConversationId !== "string") return;
+  const sessionId = hook.conversationId.toLowerCase();
+  if (!UUID.test(sessionId) || hook.rootConversationId.toLowerCase() !== sessionId) return;
+  const starting = hook.hookEventName === "PreInvocation" && hook.invocationNum === 0;
+  const outcome = hook.hookEventName === "Stop" ? stopOutcome(hook) : void 0;
+  if (!starting && !outcome) return;
+  if (typeof hook.transcriptPath !== "string" || typeof hook.lastUserInput !== "string" || !hook.lastUserInput.trim()) return;
+  const prompt = promptDetails(hook.lastUserInput).prompt.trim();
+  const transcript = hook.transcriptPath.startsWith("~/") ? path11.join(os4.homedir(), hook.transcriptPath.slice(2)) : hook.transcriptPath;
+  const desktopTranscript = path11.join(
+    os4.homedir(),
+    ".gemini",
+    "antigravity",
+    "brain",
+    sessionId,
+    ".system_generated",
+    "logs",
+    "transcript.jsonl"
+  );
+  if (transcript !== desktopTranscript) return;
+  const socket = assistantSocketPath(home);
+  if (!(await lstat(socket).catch(() => void 0))?.isSocket() || await hasOtherStop(hook)) return;
+  const file = path11.join(home, "assistant-antigravity", sessionId + ".json");
+  await withSessionLock(home, `assistant:antigravity:${sessionId}`, async () => {
+    const previous = await loadState(file);
+    if (!starting && previous?.phase !== "started") return;
+    let latest = await latestPrompt(transcript).catch(() => void 0);
+    if (starting && latest?.prompt !== prompt) {
+      await delay2(75);
+      latest = await latestPrompt(transcript).catch(() => void 0);
+    }
+    if (!latest || latest.prompt !== prompt) return;
+    const turnOrder = latest.order;
+    const { hostStartedAtMs, turnId: turnId3 } = turnOrder;
+    const sameTurn = previous?.hostStartedAtMs === hostStartedAtMs && previous.turnId === turnId3;
+    if (starting) {
+      if (latest.hasResponse || hostStartedAtMs > observedAt || observedAt - hostStartedAtMs > PROMPT_WINDOW_MS) return;
+      if (previous && (sameTurn || previous.hostStartedAtMs > hostStartedAtMs || previous.hostStartedAtMs === hostStartedAtMs && previous.turnId > turnId3)) return;
+    } else if (!sameTurn || outcome === "replied" && !latest.hasResponse) return;
+    const type = starting ? "turnStarted" : "turnFinished";
+    await saveState(file, { ...turnOrder, phase: starting ? "started" : "finished" });
+    await send(socket, {
+      type,
+      eventId: `antigravity:${type}:${sessionId}:${hostStartedAtMs}:${turnId3}`,
+      key: { agent: "antigravity", sessionId },
+      turnOrder,
+      occurredAtMs: starting ? hostStartedAtMs : observedAt,
+      ...outcome ? { outcome } : {}
+    });
+  });
+}
+
+// src/shared/collectors/journal.ts
+import { createHash as createHash4, randomUUID as randomUUID3 } from "crypto";
+import { link as link2, mkdir as mkdir3, open as open2, readdir as readdir3, readFile as readFile8, rename as rename2, unlink as unlink3 } from "fs/promises";
+import path12 from "path";
 
 // src/shared/collectors/state.ts
 var HOSTS = ["cursor", "grok", "kimi", "zcode", "antigravity"];
@@ -2798,16 +3096,16 @@ function toSnapshot(state) {
 
 // src/shared/collectors/journal.ts
 function legacyDirectory(home, key) {
-  return path9.join(home, "collectors", createHash3("sha256").update(key).digest("hex"));
+  return path12.join(home, "collectors", createHash4("sha256").update(key).digest("hex"));
 }
 function collectorDirectory(home, key) {
   const host = hostOf(key);
   const legacy = legacyDirectory(home, key);
-  return host === "kimi" || host === "zcode" ? path9.join(path9.dirname(legacy), host, path9.basename(legacy)) : legacy;
+  return host === "kimi" || host === "zcode" ? path12.join(path12.dirname(legacy), host, path12.basename(legacy)) : legacy;
 }
 async function names(directory) {
   try {
-    return await readdir2(directory);
+    return await readdir3(directory);
   } catch (error) {
     if (error.code === "ENOENT") return [];
     throw error;
@@ -2818,12 +3116,12 @@ function eventFiles(files) {
 }
 async function ensureDirectory(home, key) {
   const directory = collectorDirectory(home, key);
-  await mkdir(path9.join(directory, "outbox"), { recursive: true, mode: 448 });
+  await mkdir3(path12.join(directory, "outbox"), { recursive: true, mode: 448 });
   return directory;
 }
 async function durableWrite(filePath, value) {
-  const tempPath = path9.join(path9.dirname(filePath), `.tmp-${randomUUID()}`);
-  const file = await open(tempPath, "wx", 384);
+  const tempPath = path12.join(path12.dirname(filePath), `.tmp-${randomUUID3()}`);
+  const file = await open2(tempPath, "wx", 384);
   try {
     await file.writeFile(JSON.stringify(value));
     await file.sync();
@@ -2831,16 +3129,16 @@ async function durableWrite(filePath, value) {
     await file.close();
   }
   try {
-    await rename(tempPath, filePath);
+    await rename2(tempPath, filePath);
   } finally {
-    await unlink(tempPath).catch((error) => {
+    await unlink3(tempPath).catch((error) => {
       if (error.code !== "ENOENT") throw error;
     });
   }
 }
 async function writeOnce(filePath, raw) {
-  const tempPath = path9.join(path9.dirname(filePath), `.tmp-${randomUUID()}`);
-  const file = await open(tempPath, "wx", 384);
+  const tempPath = path12.join(path12.dirname(filePath), `.tmp-${randomUUID3()}`);
+  const file = await open2(tempPath, "wx", 384);
   try {
     await file.writeFile(raw);
     await file.sync();
@@ -2848,11 +3146,11 @@ async function writeOnce(filePath, raw) {
     await file.close();
   }
   try {
-    await link(tempPath, filePath);
+    await link2(tempPath, filePath);
   } catch (error) {
     if (error.code !== "EEXIST") throw error;
   } finally {
-    await unlink(tempPath);
+    await unlink3(tempPath);
   }
 }
 var CorruptCollectorStateError = class extends Error {
@@ -2870,7 +3168,7 @@ function createJournal(home) {
       const legacy = legacyDirectory(home, key);
       let identity;
       try {
-        identity = JSON.parse(await readFile6(path9.join(legacy, "identity.json"), "utf8"));
+        identity = JSON.parse(await readFile8(path12.join(legacy, "identity.json"), "utf8"));
       } catch (error) {
         if (error.code === "ENOENT") return;
         throw error;
@@ -2882,40 +3180,40 @@ function createJournal(home) {
       if (!stateName && quarantined.length > 0) throw new CorruptCollectorStateError(legacy);
       const directory = await ensureDirectory(home, key);
       if (stateName) {
-        const original = parseState(await readFile6(path9.join(legacy, stateName), "utf8"), key);
+        const original = parseState(await readFile8(path12.join(legacy, stateName), "utf8"), key);
         const current = await this.load(key);
         await this.save(key, reduceEvents(current ?? original, current ? Object.values(original.events) : []));
       } else {
         await this.load(key);
       }
-      await writeOnce(path9.join(directory, "identity.json"), JSON.stringify({ key }));
-      for (const name of eventFiles(await names(path9.join(legacy, "outbox")))) {
-        const source = path9.join(legacy, "outbox", name);
-        await writeOnce(path9.join(directory, "outbox", name), await readFile6(source, "utf8"));
-        await unlink(source);
+      await writeOnce(path12.join(directory, "identity.json"), JSON.stringify({ key }));
+      for (const name of eventFiles(await names(path12.join(legacy, "outbox")))) {
+        const source = path12.join(legacy, "outbox", name);
+        await writeOnce(path12.join(directory, "outbox", name), await readFile8(source, "utf8"));
+        await unlink3(source);
       }
-      const backup = path9.join(home, "collector-backups", host, path9.basename(legacy));
+      const backup = path12.join(home, "collector-backups", host, path12.basename(legacy));
       const stateFiles = files.filter((name) => name === "state.json" || quarantined.includes(name));
       if (stateFiles.length > 0) {
-        await mkdir(backup, { recursive: true, mode: 448 });
-        for (const name of stateFiles) await rename(path9.join(legacy, name), path9.join(backup, `${name}.${randomUUID()}.recovered`));
+        await mkdir3(backup, { recursive: true, mode: 448 });
+        for (const name of stateFiles) await rename2(path12.join(legacy, name), path12.join(backup, `${name}.${randomUUID3()}.recovered`));
       }
-      if (eventFiles(await names(path9.join(legacy, "outbox"))).length === 0) {
-        await unlink(path9.join(legacy, "identity.json"));
+      if (eventFiles(await names(path12.join(legacy, "outbox"))).length === 0) {
+        await unlink3(path12.join(legacy, "identity.json"));
       }
     },
     async enqueue(event3) {
       if (!HEX_HASH.test(event3.eventId)) throw new Error("invalid collector event id");
       const key = sessionKey(event3.agent, event3.nativeSessionId);
       const directory = await ensureDirectory(home, key);
-      await writeOnce(path9.join(directory, "identity.json"), JSON.stringify({ key }));
-      await writeOnce(path9.join(directory, "outbox", `${event3.eventId}.json`), JSON.stringify(event3));
+      await writeOnce(path12.join(directory, "identity.json"), JSON.stringify({ key }));
+      await writeOnce(path12.join(directory, "outbox", `${event3.eventId}.json`), JSON.stringify(event3));
     },
     async pending(key) {
-      const outbox = path9.join(collectorDirectory(home, key), "outbox");
+      const outbox = path12.join(collectorDirectory(home, key), "outbox");
       let names2;
       try {
-        names2 = await readdir2(outbox);
+        names2 = await readdir3(outbox);
       } catch (error) {
         if (error.code === "ENOENT") return [];
         throw error;
@@ -2923,7 +3221,7 @@ function createJournal(home) {
       const events = [];
       for (const name of eventFiles(names2)) {
         try {
-          const event3 = JSON.parse(await readFile6(path9.join(outbox, name), "utf8"));
+          const event3 = JSON.parse(await readFile8(path12.join(outbox, name), "utf8"));
           if (validEvent(event3, key, name.slice(0, -5))) events.push(event3);
           else console.warn(`[timeline] unsupported or invalid outbox event preserved: ${name}`);
         } catch (error) {
@@ -2933,47 +3231,47 @@ function createJournal(home) {
       return events;
     },
     async load(key) {
-      const statePath = path9.join(collectorDirectory(home, key), "state.json");
+      const statePath = path12.join(collectorDirectory(home, key), "state.json");
       try {
-        return parseState(await readFile6(statePath, "utf8"), key);
+        return parseState(await readFile8(statePath, "utf8"), key);
       } catch (error) {
         if (error instanceof UnsupportedCollectorStateError) throw error;
         if (error.code === "ENOENT") {
-          const names2 = await readdir2(path9.dirname(statePath)).catch(() => []);
+          const names2 = await readdir3(path12.dirname(statePath)).catch(() => []);
           const corrupt = names2.find((name) => name.startsWith("state.json.") && name.endsWith(".corrupt"));
-          if (corrupt) throw new CorruptCollectorStateError(path9.join(path9.dirname(statePath), corrupt));
+          if (corrupt) throw new CorruptCollectorStateError(path12.join(path12.dirname(statePath), corrupt));
           return null;
         }
-        const corruptPath = `${statePath}.${Date.now()}-${randomUUID()}.corrupt`;
-        await rename(statePath, corruptPath).catch(() => void 0);
+        const corruptPath = `${statePath}.${Date.now()}-${randomUUID3()}.corrupt`;
+        await rename2(statePath, corruptPath).catch(() => void 0);
         throw new CorruptCollectorStateError(corruptPath);
       }
     },
     async save(key, state) {
       const directory = await ensureDirectory(home, key);
-      await durableWrite(path9.join(directory, "state.json"), state);
+      await durableWrite(path12.join(directory, "state.json"), state);
     },
     async ack(key, eventIds) {
-      const outbox = path9.join(collectorDirectory(home, key), "outbox");
+      const outbox = path12.join(collectorDirectory(home, key), "outbox");
       await Promise.all(eventIds.filter((id) => HEX_HASH.test(id)).map(async (id) => {
-        await unlink(path9.join(outbox, `${id}.json`)).catch((error) => {
+        await unlink3(path12.join(outbox, `${id}.json`)).catch((error) => {
           if (error.code !== "ENOENT") throw error;
         });
       }));
     },
     async keys() {
-      const root = path9.join(home, "collectors");
-      const directories = (await names(root)).filter((name) => HEX_HASH.test(name)).map((name) => path9.join(root, name));
+      const root = path12.join(home, "collectors");
+      const directories = (await names(root)).filter((name) => HEX_HASH.test(name)).map((name) => path12.join(root, name));
       for (const host of ["kimi", "zcode"]) {
-        directories.push(...(await names(path9.join(root, host))).filter((name) => HEX_HASH.test(name)).map((name) => path9.join(root, host, name)));
+        directories.push(...(await names(path12.join(root, host))).filter((name) => HEX_HASH.test(name)).map((name) => path12.join(root, host, name)));
       }
       const keys = /* @__PURE__ */ new Set();
       for (const base of directories) {
         try {
-          const identity = JSON.parse(await readFile6(path9.join(base, "identity.json"), "utf8"));
+          const identity = JSON.parse(await readFile8(path12.join(base, "identity.json"), "utf8"));
           if (typeof identity.key !== "string" || !hostOf(identity.key)) continue;
           if (base !== collectorDirectory(home, identity.key) && base !== legacyDirectory(home, identity.key)) continue;
-          if (eventFiles(await names(path9.join(base, "outbox"))).length > 0) keys.add(identity.key);
+          if (eventFiles(await names(path12.join(base, "outbox"))).length > 0) keys.add(identity.key);
         } catch (error) {
           if (error.code === "ENOENT") continue;
           console.warn(`[timeline] unreadable collector identity ${base}: ${String(error)}`);
@@ -2982,116 +3280,6 @@ function createJournal(home) {
       return [...keys].sort();
     }
   };
-}
-
-// src/shared/collectors/lock.ts
-import { createHash as createHash4, randomUUID as randomUUID2 } from "crypto";
-import { link as link2, mkdir as mkdir2, readFile as readFile7, unlink as unlink2, writeFile } from "fs/promises";
-import path10 from "path";
-import { setTimeout as delay } from "timers/promises";
-function lockPath(home, key) {
-  return path10.join(home, "collectors", createHash4("sha256").update(key).digest("hex"), "lock");
-}
-async function readLock(filePath) {
-  let raw;
-  try {
-    raw = await readFile7(filePath, "utf8");
-  } catch (error) {
-    return error.code === "ENOENT" ? { status: "missing" } : { status: "malformed" };
-  }
-  try {
-    const value = JSON.parse(raw);
-    if (Number.isInteger(value.pid) && value.pid > 0 && typeof value.token === "string") {
-      return { status: "record", record: value };
-    }
-  } catch {
-  }
-  return { status: "malformed" };
-}
-function isDead(pid) {
-  try {
-    process.kill(pid, 0);
-    return false;
-  } catch (error) {
-    return error.code === "ESRCH";
-  }
-}
-async function releaseLock(filePath, token) {
-  const current = await readLock(filePath);
-  if (current.status === "record" && current.record.token === token && current.record.pid === process.pid) {
-    await unlink2(filePath).catch((error) => {
-      if (error.code !== "ENOENT") throw error;
-    });
-  }
-}
-async function acquireLock(filePath, deadline, depth = 0) {
-  if (depth > 16) return null;
-  const token = randomUUID2();
-  const temporary = `${filePath}.${token}.tmp`;
-  while (true) {
-    let linked = false;
-    try {
-      await writeFile(temporary, JSON.stringify({ pid: process.pid, token }), { mode: 384 });
-      await link2(temporary, filePath);
-      linked = true;
-    } catch (error) {
-      await unlink2(temporary).catch((unlinkError) => {
-        if (unlinkError.code !== "ENOENT") throw unlinkError;
-      });
-      if (error.code !== "EEXIST") throw error;
-    }
-    if (linked) {
-      await unlink2(temporary).catch((unlinkError) => {
-        if (unlinkError.code !== "ENOENT") throw unlinkError;
-      });
-      const current = await readLock(filePath);
-      if (current.status === "record" && current.record.token === token && current.record.pid === process.pid) {
-        return token;
-      }
-      if (Date.now() >= deadline) return null;
-      continue;
-    }
-    const existing = await readLock(filePath);
-    if (existing.status === "missing") {
-      if (Date.now() >= deadline) return null;
-      continue;
-    }
-    if (existing.status === "malformed") {
-      console.warn(`[timeline] preserving malformed session lock ${filePath}`);
-      return null;
-    }
-    if (isDead(existing.record.pid)) {
-      const guardPath = `${filePath}.reclaim`;
-      const guardToken = await acquireLock(guardPath, deadline, depth + 1);
-      if (guardToken) {
-        try {
-          const guard = await readLock(guardPath);
-          const current = await readLock(filePath);
-          if (guard.status === "record" && guard.record.token === guardToken && guard.record.pid === process.pid && current.status === "record" && current.record.token === existing.record.token && current.record.pid === existing.record.pid && isDead(current.record.pid)) {
-            await unlink2(filePath).catch((error) => {
-              if (error.code !== "ENOENT") throw error;
-            });
-          }
-        } finally {
-          await releaseLock(guardPath, guardToken);
-        }
-        continue;
-      }
-    }
-    if (Date.now() >= deadline) return null;
-    await delay(20);
-  }
-}
-async function withSessionLock(home, key, action, waitMs = 300) {
-  const filePath = lockPath(home, key);
-  await mkdir2(path10.dirname(filePath), { recursive: true, mode: 448 });
-  const token = await acquireLock(filePath, Date.now() + waitMs);
-  if (!token) return { acquired: false };
-  try {
-    return { acquired: true, value: await action() };
-  } finally {
-    await releaseLock(filePath, token);
-  }
 }
 
 // src/shared/collectors/ingest-event.ts
@@ -3345,16 +3533,16 @@ async function readJsonStdin(mode) {
   }
 }
 function collectorHome() {
-  return process.env.OHMYC_HOME ?? path11.join(os4.homedir(), ".config", "ohmyc");
+  return process.env.OHMYC_HOME ?? path13.join(os5.homedir(), ".config", "ohmyc");
 }
 function grokHome() {
-  return process.env.GROK_HOME ?? path11.join(os4.homedir(), ".grok");
+  return process.env.GROK_HOME ?? path13.join(os5.homedir(), ".grok");
 }
 function hydrate(events) {
   const agent = events[0]?.agent;
   if (agent === "cursor") return hydrateCursor(events);
   if (agent === "grok") return hydrateGrok(events, grokHome());
-  if (agent === "kimi") return hydrateKimi(events, process.env.KIMI_CODE_HOME ?? path11.join(os4.homedir(), ".kimi-code"));
+  if (agent === "kimi") return hydrateKimi(events, process.env.KIMI_CODE_HOME ?? path13.join(os5.homedir(), ".kimi-code"));
   return Promise.resolve([]);
 }
 async function parseHook(host, input) {
@@ -3384,6 +3572,7 @@ async function runHookMode(requestedHost) {
   const input = await readJsonStdin("--hook");
   const host = requestedHost === "auto" ? detectHost(input, process.env) : requestedHost;
   if (!host) fail("unable to detect native hook host");
+  const assistant = host === "antigravity" ? reportAntigravityTurn(input, collectorHome(), Date.now()).catch(() => void 0) : void 0;
   const events = await parseHook(host, input);
   if (events.length > 0) {
     await withCollectorWriter(async (write) => {
@@ -3392,7 +3581,10 @@ async function runHookMode(requestedHost) {
   } else if (host !== "antigravity") {
     fail(`invalid ${host} hook payload`);
   }
-  if (host === "antigravity") process.stdout.write("{}\n");
+  if (host === "antigravity") {
+    await assistant;
+    process.stdout.write("{}\n");
+  }
 }
 async function runReplayMode() {
   await withCollectorWriter(async (write) => {

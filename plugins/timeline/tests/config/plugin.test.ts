@@ -464,6 +464,17 @@ it('packages the OpenCode v2 server and TUI as separate entrypoints', () => {
   }
 })
 
+it('includes the shared assistant wire module with the installed Node hooks', () => {
+  const root = path.resolve(import.meta.dirname, '../..')
+  const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'))
+  expect(pkg.files).toContain('hooks')
+  for (const host of ['claude', 'codex']) {
+    const hook = readFileSync(path.join(root, 'hooks', host, 'assistant.mjs'), 'utf8')
+    expect(hook).toContain("'../assistant/wire.mjs'")
+  }
+  expect(existsSync(path.join(root, 'hooks', 'assistant', 'wire.mjs'))).toBe(true)
+})
+
 describe('Antigravity plugin installation', () => {
   it('records native turns and invoked skills from installed hooks', () => {
     const pluginRoot = path.resolve(import.meta.dirname, '../..')

@@ -6,6 +6,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { assistantSocketPath, encodeAssistantFrame } from '../../../hooks/assistant/wire.mjs'
 import { withSessionLock } from '../../shared/collectors/lock'
 import { isStepIndex, object, promptDetails } from './hooks'
 
@@ -128,7 +129,7 @@ function send(socketPath: string, frame: object): Promise<void> {
   return new Promise(resolve => {
     const socket = createConnection(socketPath)
     const timeout = setTimeout(() => socket.destroy(), 150)
-    socket.once('connect', () => socket.end(JSON.stringify(frame) + '\n'))
+    socket.once('connect', () => socket.end(encodeAssistantFrame(frame)))
     socket.once('error', () => socket.destroy())
     socket.once('close', () => {
       clearTimeout(timeout)
@@ -154,7 +155,7 @@ export async function reportAntigravityTurn(input: unknown, home: string, observ
   const desktopTranscript = path.join(os.homedir(), '.gemini', 'antigravity', 'brain',
     sessionId, '.system_generated', 'logs', 'transcript.jsonl')
   if (transcript !== desktopTranscript) return
-  const socket = path.join(home, 'assistant-events.sock')
+  const socket = assistantSocketPath(home)
   if (!(await lstat(socket).catch(() => undefined))?.isSocket() || await hasOtherStop(hook)) return
 
   const file = path.join(home, 'assistant-antigravity', sessionId + '.json')
@@ -180,7 +181,7 @@ export async function reportAntigravityTurn(input: unknown, home: string, observ
     const type = starting ? 'turnStarted' : 'turnFinished'
     await saveState(file, { ...turnOrder, phase: starting ? 'started' : 'finished' })
     await send(socket, {
-      v: 1, type, eventId: `antigravity:${type}:${sessionId}:${hostStartedAtMs}:${turnId}`,
+      type, eventId: `antigravity:${type}:${sessionId}:${hostStartedAtMs}:${turnId}`,
       key: { agent: 'antigravity', sessionId }, turnOrder,
       occurredAtMs: starting ? hostStartedAtMs : observedAt,
       ...(outcome ? { outcome } : {}),

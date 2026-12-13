@@ -1,6 +1,5 @@
 import { createConnection, type Socket } from 'node:net'
-import { homedir } from 'node:os'
-import path from 'node:path'
+import { assistantSocketPath, encodeAssistantFrame } from '../../hooks/assistant/wire.mjs'
 
 export type SessionKey = { agent: 'opencode'; sessionId: string }
 export type TurnOrder = { hostStartedAtMs: number; turnId: string }
@@ -35,7 +34,6 @@ export type AssistantEvent =
 export const opencodeKey = (sessionId: string): SessionKey => ({ agent: 'opencode', sessionId })
 
 const maxFrameBytes = 1 << 20
-const socketPath = () => path.join(process.env.OHMYC_HOME ?? path.join(homedir(), '.config', 'ohmyc'), 'assistant-events.sock')
 
 export function connectAssistantSocket(options: {
   path?: string
@@ -61,7 +59,7 @@ export function connectAssistantSocket(options: {
   function connect() {
     if (closed) return
     ready = false
-    const stream = createConnection(options.path ?? socketPath())
+    const stream = createConnection(options.path ?? assistantSocketPath())
     socket = stream
     stream.unref()
     const handshake = setTimeout(() => stream.destroy(), 5000)
@@ -82,7 +80,7 @@ export function connectAssistantSocket(options: {
       try {
         const first = await options.snapshot?.()
         if (stream.destroyed) return
-        if (first) write(stream, JSON.stringify({ v: 1, ...first }) + '\n')
+        if (first) write(stream, encodeAssistantFrame(first))
         for (const line of backlog) {
           if (stream.destroyed) return
           write(stream, line)
@@ -105,7 +103,7 @@ export function connectAssistantSocket(options: {
     send(event: AssistantEvent): boolean {
       const stream = socket
       if (!stream || stream.connecting || stream.destroyed) return false
-      const line = JSON.stringify({ v: 1, ...event }) + '\n'
+      const line = encodeAssistantFrame(event)
       const bytes = Buffer.byteLength(line)
       if (bytes >= maxFrameBytes) return false
       if (ready) {

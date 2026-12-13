@@ -2,7 +2,7 @@
 // opencode.ts
 import { appendFileSync, mkdirSync } from "fs";
 import os from "os";
-import path from "path";
+import path3 from "path";
 import { Database } from "bun:sqlite";
 
 // ../../node_modules/.bun/@ohmyc+timeline@..+..+vendor+ohmyc-timeline-usage-v5-8b84a5e640bd.tgz/node_modules/@ohmyc/timeline/dist/chunk-3DZYXYFD.js
@@ -212,6 +212,338 @@ function migrate(db, options) {
   apply();
 }
 
+// src/opencode/assistant-server.ts
+import { createHash, randomUUID } from "crypto";
+import path2 from "path";
+
+// src/opencode/assistant-wire.ts
+import { createConnection } from "net";
+
+// hooks/assistant/wire.mjs
+import { homedir } from "os";
+import path from "path";
+function assistantSocketPath(home = process.env.OHMYC_HOME) {
+  return path.join(home || path.join(homedir(), ".config", "ohmyc"), "assistant-events.sock");
+}
+function encodeAssistantFrame(event) {
+  return JSON.stringify({ ...event, v: 1 }) + `
+`;
+}
+
+// src/opencode/assistant-wire.ts
+var opencodeKey = (sessionId) => ({ agent: "opencode", sessionId });
+var maxFrameBytes = 1 << 20;
+function connectAssistantSocket(options = {}) {
+  let socket;
+  let retry;
+  let closed = false;
+  let ready = false;
+  let backlog = [];
+  let backlogBytes = 0;
+  function write(stream, line) {
+    if (stream.writableLength + Buffer.byteLength(line) >= maxFrameBytes) {
+      stream.destroy();
+      return;
+    }
+    stream.write(line);
+  }
+  function connect() {
+    if (closed)
+      return;
+    ready = false;
+    const stream = createConnection(options.path ?? assistantSocketPath());
+    socket = stream;
+    stream.unref();
+    const handshake = setTimeout(() => stream.destroy(), 5000);
+    handshake.unref();
+    stream.on("error", () => {});
+    stream.once("close", () => {
+      clearTimeout(handshake);
+      socket = undefined;
+      ready = false;
+      backlog = [];
+      backlogBytes = 0;
+      if (!closed) {
+        retry = setTimeout(connect, options.retryMs ?? 1500);
+        retry.unref();
+      }
+    });
+    stream.once("connect", async () => {
+      try {
+        const first = await options.snapshot?.();
+        if (stream.destroyed)
+          return;
+        if (first)
+          write(stream, encodeAssistantFrame(first));
+        for (const line of backlog) {
+          if (stream.destroyed)
+            return;
+          write(stream, line);
+        }
+        backlog = [];
+        backlogBytes = 0;
+        clearTimeout(handshake);
+        if (stream.destroyed)
+          return;
+        ready = true;
+        options.onReady?.();
+      } catch {
+        stream.destroy();
+      }
+    });
+  }
+  connect();
+  return {
+    connected: () => Boolean(socket && !socket.connecting && !socket.destroyed),
+    send(event) {
+      const stream = socket;
+      if (!stream || stream.connecting || stream.destroyed)
+        return false;
+      const line = encodeAssistantFrame(event);
+      const bytes = Buffer.byteLength(line);
+      if (bytes >= maxFrameBytes)
+        return false;
+      if (ready) {
+        write(stream, line);
+        return !stream.destroyed;
+      }
+      if (backlogBytes + bytes >= maxFrameBytes) {
+        stream.destroy();
+        return false;
+      }
+      backlog.push(line);
+      backlogBytes += bytes;
+      return true;
+    },
+    close() {
+      closed = true;
+      clearTimeout(retry);
+      socket?.destroy();
+    }
+  };
+}
+
+// src/opencode/assistant-server.ts
+var serverID = randomUUID();
+function knownRequests(raw) {
+  const known = new Map;
+  if (!Array.isArray(raw))
+    return known;
+  for (const entry of raw) {
+    if (!Array.isArray(entry))
+      continue;
+    const [id, request] = entry;
+    if (typeof id === "string" && request && typeof request === "object" && "sessionID" in request && typeof request.sessionID === "string" && "occurredAtMs" in request && Number.isSafeInteger(request.occurredAtMs)) {
+      known.set(id, { sessionID: request.sessionID, occurredAtMs: request.occurredAtMs });
+    }
+  }
+  return known;
+}
+function storedTurn(raw) {
+  if (!raw || typeof raw !== "object" || !("order" in raw) || !("seq" in raw) || !("finished" in raw) || typeof raw.seq !== "number" || typeof raw.finished !== "boolean")
+    return;
+  const order = raw.order;
+  if (!order || typeof order !== "object" || !("turnId" in order) || !("hostStartedAtMs" in order) || typeof order.turnId !== "string" || typeof order.hostStartedAtMs !== "number")
+    return;
+  return { order: { turnId: order.turnId, hostStartedAtMs: order.hostStartedAtMs }, seq: raw.seq, finished: raw.finished };
+}
+function createOpenCodeAssistant(ctx, options) {
+  const scope = createHash("sha256").update(JSON.stringify([ctx.location.directory, ctx.location.workspaceID])).digest("hex").slice(0, 24);
+  const sourceId = `opencode:${serverID}:${scope}`;
+  const requestsKey = `assistant.requests.${scope}`;
+  const controller = new AbortController;
+  const restore = ctx.storage.get(requestsKey).then(knownRequests, () => new Map);
+  const roots = new Map;
+  const turns = new Map;
+  const remember = (cache, key, value) => {
+    cache.delete(key);
+    cache.set(key, value);
+    if (cache.size > 256) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined)
+        cache.delete(oldest);
+    }
+  };
+  const report = (error) => options.log("debug", "OpenCode assistant event unavailable", { error: String(error) });
+  const store = (key, value) => ctx.storage.set(key, value).catch(report);
+  let requestWrites = Promise.resolve(undefined);
+  let watermark = 0;
+  function saveRequests(requests) {
+    const snapshot2 = [...requests];
+    requestWrites = requestWrites.then(() => store(requestsKey, snapshot2));
+  }
+  async function rootOf(sessionID) {
+    const cached = roots.get(sessionID);
+    if (cached)
+      return cached;
+    const seen = new Set;
+    let id = sessionID;
+    while (!seen.has(id) && seen.size < 32) {
+      seen.add(id);
+      const session = await ctx.session.get({ sessionID: id });
+      if (!session.parentID) {
+        remember(roots, sessionID, session);
+        return session;
+      }
+      id = session.parentID;
+    }
+    throw Error("Cannot resolve OpenCode root session");
+  }
+  async function approval(request, occurredAtMs) {
+    const root = await rootOf(request.sessionID);
+    return {
+      key: opencodeKey(root.id),
+      requestId: request.id,
+      summary: request.action.slice(0, 140),
+      ...root.id !== request.sessionID ? { subagentSessionId: request.sessionID } : {},
+      occurredAtMs
+    };
+  }
+  async function snapshot() {
+    const snapshotStartedAtMs = Date.now() - 1;
+    watermark = snapshotStartedAtMs;
+    const requests = await restore;
+    const before = new Map(requests);
+    const ids = [...new Set([...before.values()].map((request) => request.sessionID))];
+    const pending = (await Promise.all(ids.map((sessionID) => ctx.permission.list({ sessionID })))).flat();
+    const activeRequests = await Promise.all(pending.map((request) => approval(request, requests.get(request.id)?.occurredAtMs ?? snapshotStartedAtMs)));
+    const active = new Set(activeRequests.map((request) => request.requestId));
+    for (const [id, request] of before) {
+      if (!active.has(id) && request.occurredAtMs <= snapshotStartedAtMs && requests.get(id) === request)
+        requests.delete(id);
+    }
+    saveRequests(requests);
+    return { type: "syncPendingApprovals", agent: "opencode", sourceId, snapshotStartedAtMs, activeRequests };
+  }
+  const wire = connectAssistantSocket({ ...options, snapshot });
+  async function resolveInterrupted(sessionID, eventId, occurredAtMs) {
+    const requests = await restore;
+    const candidates = [...requests].filter(([, request]) => request.sessionID === sessionID);
+    if (!candidates.length)
+      return;
+    const active = new Set((await ctx.permission.list({ sessionID })).map((request) => request.id));
+    const root = await rootOf(sessionID);
+    for (const [requestId, request] of candidates) {
+      if (active.has(requestId) || requests.get(requestId) !== request)
+        continue;
+      requests.delete(requestId);
+      wire.send({
+        type: "approvalResolved",
+        eventId: `${eventId}:${requestId}`,
+        key: opencodeKey(root.id),
+        sourceId,
+        requestId,
+        outcome: "cancelled",
+        occurredAtMs
+      });
+    }
+    saveRequests(requests);
+  }
+  async function handle(event) {
+    if (event.location && (event.location.directory !== ctx.location.directory || ("workspaceID" in event.location) && event.location.workspaceID !== ctx.location.workspaceID))
+      return;
+    const type = event.type;
+    if (type === "permission.asked" || type === "permission.replied") {
+      const requests = await restore;
+      if (!event.location) {
+        const owner = await ctx.session.get({ sessionID: event.data.sessionID });
+        if (owner.location.directory !== ctx.location.directory)
+          return;
+      }
+      if (type === "permission.asked") {
+        const request = event.data;
+        if (requests.has(request.id))
+          return;
+        let occurredAtMs2 = Math.trunc(event.created);
+        if (occurredAtMs2 <= watermark) {
+          const pending = await ctx.permission.list({ sessionID: request.sessionID });
+          if (!pending.some((item) => item.id === request.id))
+            return;
+          occurredAtMs2 = Math.max(Date.now(), watermark + 1);
+        }
+        requests.set(request.id, { sessionID: request.sessionID, occurredAtMs: occurredAtMs2 });
+        saveRequests(requests);
+        wire.send({ type: "approvalRequested", eventId: event.id, sourceId, ...await approval(request, occurredAtMs2) });
+      } else {
+        const { sessionID: sessionID2, requestID, reply } = event.data;
+        requests.delete(requestID);
+        saveRequests(requests);
+        const root2 = await rootOf(sessionID2);
+        wire.send({
+          type: "approvalResolved",
+          eventId: event.id,
+          key: opencodeKey(root2.id),
+          sourceId,
+          requestId: requestID,
+          outcome: reply === "reject" ? "denied" : "approved",
+          occurredAtMs: Math.trunc(event.created)
+        });
+      }
+      return;
+    }
+    if (type !== "session.execution.started" && type !== "session.execution.succeeded" && type !== "session.execution.failed" && type !== "session.execution.interrupted")
+      return;
+    const { sessionID } = event.data;
+    const root = await ctx.session.get({ sessionID });
+    if (root.location.directory !== ctx.location.directory)
+      return;
+    const occurredAtMs = Math.trunc(event.created);
+    if (type === "session.execution.interrupted") {
+      await resolveInterrupted(sessionID, event.id, occurredAtMs).catch(report);
+    }
+    if (root.parentID)
+      return;
+    const storageKey = `assistant.turn.${sessionID}`;
+    const previous = turns.get(sessionID) ?? storedTurn(await ctx.storage.get(storageKey).catch(() => {
+      return;
+    }));
+    const seq = event.durable.seq;
+    if (previous && seq <= previous.seq)
+      return;
+    const base = {
+      eventId: event.id,
+      key: opencodeKey(sessionID),
+      title: root.title,
+      cwd: root.location.directory,
+      project: path2.basename(root.location.directory),
+      occurredAtMs
+    };
+    if (type === "session.execution.started") {
+      const order = { hostStartedAtMs: occurredAtMs, turnId: `${String(seq).padStart(16, "0")}:${event.id}` };
+      const turn = { order, seq, finished: false };
+      remember(turns, sessionID, turn);
+      wire.send({ ...base, type: "turnStarted", turnOrder: order });
+      await store(storageKey, turn);
+    } else if (previous && !previous.finished) {
+      const turn = { ...previous, seq, finished: true };
+      remember(turns, sessionID, turn);
+      wire.send({
+        ...base,
+        type: "turnFinished",
+        turnOrder: turn.order,
+        outcome: type === "session.execution.succeeded" ? "replied" : type === "session.execution.failed" ? "failed" : "interrupted"
+      });
+      await store(storageKey, turn);
+    }
+  }
+  const done = (async () => {
+    for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+      if (controller.signal.aborted)
+        break;
+      await handle(event).catch(report);
+    }
+  })().catch((error) => {
+    if (!controller.signal.aborted)
+      report(error);
+  });
+  return async () => {
+    controller.abort();
+    wire.close();
+    await done;
+    await requestWrites;
+  };
+}
+
 // src/opencode/v2.ts
 var checkpointEvents = new Set([
   "session.inbox.delivered",
@@ -404,7 +736,7 @@ function createOpenCodeV2Runtime(ctx, deps) {
 }
 
 // opencode.ts
-var LOG_FILE = path.join(os.tmpdir(), "timeline-plugin.log");
+var LOG_FILE = path3.join(os.tmpdir(), "timeline-plugin.log");
 function responseData(label, response) {
   if (response.error || response.data === undefined) {
     throw new Error(`${label} failed: ${JSON.stringify(response.error ?? "missing data")}`);
@@ -457,12 +789,12 @@ function log(level, message, extra) {
   }
 }
 function getDbPath() {
-  const home = process.env.OHMYC_HOME || path.join(os.homedir(), ".config", "ohmyc");
-  return path.join(home, "timeline.db");
+  const home = process.env.OHMYC_HOME || path3.join(os.homedir(), ".config", "ohmyc");
+  return path3.join(home, "timeline.db");
 }
 function ensureDb() {
   const dbPath = getDbPath();
-  mkdirSync(path.dirname(dbPath), { recursive: true });
+  mkdirSync(path3.dirname(dbPath), { recursive: true });
   const db = new Database(dbPath);
   db.exec("PRAGMA busy_timeout = 5000");
   db.exec("PRAGMA journal_mode = WAL");
@@ -513,10 +845,10 @@ function createAccumulator(sessionId, project = "unknown") {
 }
 function getProjectName(input) {
   if (input.project?.worktree) {
-    return path.basename(input.project.worktree);
+    return path3.basename(input.project.worktree);
   }
   if (input.directory) {
-    return path.basename(input.directory);
+    return path3.basename(input.directory);
   }
   return "unknown";
 }
@@ -1177,7 +1509,7 @@ async function setupOpenCodeV2(ctx) {
     hasExistingSession: (id) => Boolean(db.query("SELECT 1 FROM sessions WHERE session_id = ?").get(id)),
     writeTree: async (tree) => {
       const handler = createEventHandler({
-        project: path.basename(tree.info.directory),
+        project: path3.basename(tree.info.directory),
         writer,
         log,
         loadSessionTree: async () => tree
@@ -1202,10 +1534,18 @@ async function setupOpenCodeV2(ctx) {
     await disposeTimelineRuntime(runtime.dispose, () => db.close());
     throw error;
   }
+  let stopAssistant;
+  try {
+    stopAssistant = createOpenCodeAssistant(ctx, { log });
+  } catch (error) {
+    log("debug", "OpenCode assistant unavailable", { error: String(error) });
+  }
   return async () => {
     controller.abort();
+    const assistantStopped = stopAssistant?.();
     await events;
     await disposeTimelineRuntime(runtime.dispose, () => db.close());
+    await assistantStopped?.catch((error) => log("debug", "OpenCode assistant cleanup failed", { error: String(error) }));
   };
 }
 var opencode_default = {

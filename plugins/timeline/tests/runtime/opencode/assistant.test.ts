@@ -105,6 +105,31 @@ async function fixture(socketPath?: string, saved = new Map<string, unknown>()) 
 }
 
 describe('OpenCode assistant transport and projection', () => {
+  it('finishes B in the shared workspace while A is still pending approval', async () => {
+    const f = await fixture()
+    await f.listen()
+    f.start()
+    await vi.waitFor(() => expect(f.frames[0]?.type).toBe('syncPendingApprovals'))
+    f.emit('session.execution.started', { sessionID: 'A' }, { durable: { seq: 1 } })
+    f.ask('only-a', 'A')
+    f.emit('session.execution.started', { sessionID: 'B' }, { durable: { seq: 1 } })
+    f.emit('session.execution.succeeded', { sessionID: 'B' }, { durable: { seq: 2 } })
+    await vi.waitFor(() => expect(f.frames.some(frame => frame.type === 'turnFinished')).toBe(true))
+    expect(f.frames.slice(1).map(frame => [frame.type, 'key' in frame && frame.key.sessionId])).toEqual([
+      ['turnStarted', 'A'], ['approvalRequested', 'A'], ['turnStarted', 'B'], ['turnFinished', 'B'],
+    ])
+    expect(f.frames[4]).toMatchObject({ outcome: 'replied' })
+    expect(f.pending.has('only-a')).toBe(true)
+
+    f.reply('only-a', 'A')
+    f.emit('session.execution.succeeded', { sessionID: 'A' }, { durable: { seq: 2 } })
+    await vi.waitFor(() => expect(f.frames).toHaveLength(7))
+    expect(f.frames.slice(5)).toMatchObject([
+      { type: 'approvalResolved', key: { sessionId: 'A' }, requestId: 'only-a' },
+      { type: 'turnFinished', key: { sessionId: 'A' }, outcome: 'replied' },
+    ])
+  })
+
   it('uses stable native turn order and rejects duplicate or out-of-order execution events', async () => {
     const f = await fixture()
     await f.listen()

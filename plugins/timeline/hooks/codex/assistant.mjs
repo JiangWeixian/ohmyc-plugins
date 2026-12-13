@@ -8,6 +8,7 @@ import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { assistantSocketPath, encodeAssistantFrame } from '../assistant/wire.mjs'
 
 // SessionEnd hooks are killed after one second.
 const DEADLINE_MS = 800
@@ -108,8 +109,7 @@ async function main() {
     || firstLine(payload?.prompt)
   const out = frames(payload, Date.now(), title)
   if (!out.length) return
-  const ohmycHome = process.env.OHMYC_HOME || path.join(home, '.config', 'ohmyc')
-  await send(path.join(ohmycHome, 'assistant-events.sock'), out.map(frame => `${JSON.stringify(frame)}\n`))
+  await send(assistantSocketPath(), out.map(encodeAssistantFrame))
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

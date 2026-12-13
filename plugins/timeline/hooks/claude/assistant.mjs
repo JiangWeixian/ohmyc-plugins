@@ -6,12 +6,13 @@ import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { assistantSocketPath, encodeAssistantFrame } from '../assistant/wire.mjs'
 import { pendingTool, promptTurn, stopProgress, toolDecision, transcriptAt } from './transcript.mjs'
 
 const execFile = promisify(run)
 const script = fileURLToPath(import.meta.url)
 const registry = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(homedir(), '.claude'), 'sessions')
-const endpoint = path.join(process.env.OHMYC_HOME || path.join(homedir(), '.config', 'ohmyc'), 'assistant-events.sock')
+const endpoint = assistantSocketPath()
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 function presence(pid) {
@@ -44,10 +45,6 @@ function openAssistant() {
   })
 }
 
-function line(event) {
-  return JSON.stringify({ v: 1, ...event }) + '\n'
-}
-
 function write(socket, event) {
   return new Promise(resolve => {
     if (socket.destroyed || socket.writableLength > 64 * 1024) {
@@ -55,7 +52,7 @@ function write(socket, event) {
       resolve(false)
       return
     }
-    socket.write(line(event), error => resolve(!error))
+    socket.write(encodeAssistantFrame(event), error => resolve(!error))
   })
 }
 
