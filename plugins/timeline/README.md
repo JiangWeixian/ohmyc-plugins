@@ -100,6 +100,12 @@ Requires OpenCode 2.0.32 or newer. Add to `opencode.json`:
 OpenCode 1.18.29 and newer 1.x releases can use the same package with the
 `plugin` configuration key.
 
+On OpenCode v2, the same configuration reports conversations open in the TUI
+and sends live reply and approval events to the OhMyC desktop assistant.
+For jump-back, run the TUI in tmux with `set -g focus-events on`. The server,
+TUI and desktop app use the same `OHMYC_HOME`; assistant events use
+`assistant-events.sock` in that directory.
+
 V2 records checkpoints from session events and keeps collected history in
 OpenCode's plugin storage across compaction and restarts. Child sessions are
 merged into their root after the plugin observes their activity. It does not

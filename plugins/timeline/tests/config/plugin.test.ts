@@ -453,6 +453,17 @@ describe('Kimi App repository installation', () => {
   })
 })
 
+it('packages the OpenCode v2 server and TUI as separate entrypoints', () => {
+  const root = path.resolve(import.meta.dirname, '../..')
+  const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'))
+  expect(pkg.main).toBe('dist/index.js')
+  expect(pkg.exports).toEqual({ '.': './index.js', './tui': './tui.js' })
+  expect(pkg.files).toEqual(expect.arrayContaining(['dist', 'index.js', 'tui.js']))
+  for (const entry of ['index.js', 'tui.js', 'dist/index.js', 'dist/tui.js']) {
+    expect(existsSync(path.join(root, entry))).toBe(true)
+  }
+})
+
 describe('Antigravity plugin installation', () => {
   it('records native turns and invoked skills from installed hooks', () => {
     const pluginRoot = path.resolve(import.meta.dirname, '../..')

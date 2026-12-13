@@ -13,6 +13,7 @@ import { migrate } from '@ohmyc/timeline/migrate'
 import type { Plugin, PluginInput } from '@opencode-ai/plugin'
 import type { Plugin as V2Plugin } from '@opencode/plugin'
 import type { ParsedSessionData } from '@ohmyc/timeline/ingest'
+import { createOpenCodeAssistant } from './src/opencode/assistant-server'
 import { createOpenCodeV2Runtime } from './src/opencode/v2'
 
 const LOG_FILE = path.join(os.tmpdir(), 'timeline-plugin.log')
@@ -1028,10 +1029,18 @@ export async function setupOpenCodeV2(ctx: V2Plugin.Context) {
     await disposeTimelineRuntime(runtime.dispose, () => db.close())
     throw error
   }
+  let stopAssistant: (() => Promise<void>) | undefined
+  try {
+    stopAssistant = createOpenCodeAssistant(ctx, { log })
+  } catch (error) {
+    log('debug', 'OpenCode assistant unavailable', { error: String(error) })
+  }
   return async () => {
     controller.abort()
+    const assistantStopped = stopAssistant?.()
     await events
     await disposeTimelineRuntime(runtime.dispose, () => db.close())
+    await assistantStopped?.catch(error => log('debug', 'OpenCode assistant cleanup failed', { error: String(error) }))
   }
 }
 
