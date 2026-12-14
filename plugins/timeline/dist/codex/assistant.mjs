@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 
 // src/agents/codex/assistant.ts
-import { readdirSync } from "fs";
-import { homedir as homedir2 } from "os";
-import path2 from "path";
-import { pathToFileURL } from "url";
+import { readdirSync } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import path2 from "node:path";
+import { pathToFileURL } from "node:url";
 
 // src/shared/assistant/wire.ts
-import { createConnection } from "net";
-import { homedir } from "os";
-import path from "path";
+import { createConnection } from "node:net";
+import { homedir } from "node:os";
+import path from "node:path";
 function assistantSocketPath(home = process.env.OHMYC_HOME) {
   return path.join(home || path.join(homedir(), ".config", "ohmyc"), "assistant-events.sock");
 }
@@ -81,14 +81,13 @@ function frames(input, now, title = "") {
   }];
 }
 var firstLine = (value) => text(value).split("\n")[0].slice(0, TITLE_MAX);
-function threadTitle(sessionId, codexHome) {
+async function threadTitle(sessionId, codexHome) {
   try {
     const versions = readdirSync(codexHome).map((name) => /^state_(\d+)\.sqlite$/.exec(name)).filter((match) => match !== null).sort((a, b) => Number(a[1]) - Number(b[1]));
     const latest = versions.at(-1);
     if (!latest) return "";
-    const sqlite = process.getBuiltinModule?.("node:sqlite");
-    if (!sqlite) return "";
-    const db = new sqlite.DatabaseSync(path2.join(codexHome, latest[0]), { readOnly: true });
+    const { DatabaseSync } = await import("node:sqlite");
+    const db = new DatabaseSync(path2.join(codexHome, latest[0]), { readOnly: true });
     try {
       const row = db.prepare("SELECT COALESCE(NULLIF(name, ''), title) AS title FROM threads WHERE id = ?").get(sessionId);
       return firstLine(row?.title);
@@ -105,7 +104,7 @@ async function main() {
   for await (const chunk of process.stdin) input += chunk;
   const payload = object(JSON.parse(input));
   const home = process.env.HOME || homedir2();
-  const title = threadTitle(text(payload?.session_id), process.env.CODEX_HOME || path2.join(home, ".codex")) || firstLine(payload?.prompt);
+  const title = await threadTitle(text(payload?.session_id), process.env.CODEX_HOME || path2.join(home, ".codex")) || firstLine(payload?.prompt);
   const out = frames(payload, Date.now(), title);
   if (!out.length) return;
   await sendAssistantEvents(assistantSocketPath(), out, DEADLINE_MS);

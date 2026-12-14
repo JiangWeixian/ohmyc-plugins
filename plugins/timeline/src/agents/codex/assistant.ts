@@ -69,7 +69,7 @@ export function frames(input: unknown, now: number, title = '') {
 const firstLine = (value: unknown) => text(value).split('\n')[0].slice(0, TITLE_MAX)
 
 /** The thread's name as Codex shows it, read from Codex's own state database. */
-function threadTitle(sessionId: string, codexHome: string) {
+async function threadTitle(sessionId: string, codexHome: string) {
   try {
     const versions = readdirSync(codexHome)
       .map(name => /^state_(\d+)\.sqlite$/.exec(name))
@@ -77,10 +77,8 @@ function threadTitle(sessionId: string, codexHome: string) {
       .sort((a, b) => Number(a[1]) - Number(b[1]))
     const latest = versions.at(-1)
     if (!latest) return ''
-    // tsup strips the required node: prefix from dynamic SQLite imports.
-    const sqlite = process.getBuiltinModule?.('node:sqlite')
-    if (!sqlite) return ''
-    const db = new sqlite.DatabaseSync(path.join(codexHome, latest[0]), { readOnly: true })
+    const { DatabaseSync } = await import('node:sqlite')
+    const db = new DatabaseSync(path.join(codexHome, latest[0]), { readOnly: true })
     try {
       const row = db.prepare("SELECT COALESCE(NULLIF(name, ''), title) AS title FROM threads WHERE id = ?").get(sessionId)
       return firstLine(row?.title)
@@ -99,7 +97,7 @@ async function main() {
   for await (const chunk of process.stdin) input += chunk
   const payload = object(JSON.parse(input))
   const home = process.env.HOME || homedir()
-  const title = threadTitle(text(payload?.session_id), process.env.CODEX_HOME || path.join(home, '.codex'))
+  const title = await threadTitle(text(payload?.session_id), process.env.CODEX_HOME || path.join(home, '.codex'))
     || firstLine(payload?.prompt)
   const out = frames(payload, Date.now(), title)
   if (!out.length) return

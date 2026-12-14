@@ -1358,11 +1358,11 @@ var CAC = class extends EventEmitter {
 var cac = (name = "") => new CAC(name);
 
 // src/ingest.ts
-import os7 from "os";
-import path13 from "path";
+import os7 from "node:os";
+import path13 from "node:path";
 
 // src/agents/codex/skill.ts
-import { readFileSync as readFileSync2 } from "fs";
+import { readFileSync as readFileSync2 } from "node:fs";
 
 // src/shared/payload.ts
 function object2(value) {
@@ -1408,7 +1408,7 @@ function addCodexReadSkills(data) {
 }
 
 // src/shared/collectors/skill.ts
-import path3 from "path";
+import path3 from "node:path";
 function skillFromReadPaths(input, output, cwd) {
   if (typeof input !== "string" || !input.trim() || typeof output !== "string" || !path3.isAbsolute(output)) return void 0;
   if (!path3.isAbsolute(input) && (!cwd || !path3.isAbsolute(cwd))) return void 0;
@@ -1437,10 +1437,10 @@ function cursorReadSkill(name, input, output, succeeded, cwd) {
 }
 
 // src/agents/cursor/hooks.ts
-import path4 from "path";
+import path4 from "node:path";
 
 // src/shared/collectors/identity.ts
-import { createHash } from "crypto";
+import { createHash } from "node:crypto";
 function hasText(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -1572,8 +1572,8 @@ function parseCursorHook(input, observedAt) {
 }
 
 // src/agents/cursor/transcript.ts
-import { createHash as createHash2 } from "crypto";
-import { readFile, stat } from "fs/promises";
+import { createHash as createHash2 } from "node:crypto";
+import { readFile, stat } from "node:fs/promises";
 function contentText(content) {
   if (typeof content === "string") return content;
   if (!Array.isArray(content)) return "";
@@ -1899,9 +1899,9 @@ function parseGrokHook(input, observedAt) {
 }
 
 // src/agents/grok/session.ts
-import { readdir, readFile as readFile2, stat as stat2 } from "fs/promises";
-import os3 from "os";
-import path5 from "path";
+import { readdir, readFile as readFile2, stat as stat2 } from "node:fs/promises";
+import os3 from "node:os";
+import path5 from "node:path";
 function nonnegativeInteger(value) {
   return typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value >= 0;
 }
@@ -2160,7 +2160,7 @@ async function hydrateGrok(events, grokHome = process.env.GROK_HOME ?? path5.joi
 }
 
 // src/agents/zcode/hooks.ts
-import { readFile as readFile3 } from "fs/promises";
+import { readFile as readFile3 } from "node:fs/promises";
 async function transcriptPrompt(file) {
   if (!file) return void 0;
   try {
@@ -2225,7 +2225,7 @@ async function parseZcodeHook(input, observedAt) {
 }
 
 // src/agents/kimi/hooks.ts
-import path6 from "path";
+import path6 from "node:path";
 function turnId2(value) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? String(value) : void 0;
 }
@@ -2270,9 +2270,9 @@ function parseKimiHook(input, observedAt) {
 }
 
 // src/agents/kimi/session.ts
-import { readFile as readFile4, realpath, stat as stat3 } from "fs/promises";
-import os4 from "os";
-import path7 from "path";
+import { readFile as readFile4, realpath, stat as stat3 } from "node:fs/promises";
+import os4 from "node:os";
+import path7 from "node:path";
 function time(value) {
   if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
   if (typeof value !== "string") return void 0;
@@ -2438,18 +2438,18 @@ async function hydrateKimi(events, home = process.env.KIMI_CODE_HOME ?? path7.jo
 }
 
 // src/agents/antigravity/assistant.ts
-import { randomUUID as randomUUID2 } from "crypto";
-import { constants } from "fs";
-import { lstat, mkdir as mkdir2, open, readdir as readdir2, readFile as readFile7, realpath as realpath2, rename, unlink as unlink2, writeFile as writeFile2 } from "fs/promises";
-import os6 from "os";
-import path11 from "path";
-import { setTimeout as delay2 } from "timers/promises";
-import { fileURLToPath } from "url";
+import { randomUUID as randomUUID2 } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, mkdir as mkdir2, open, readdir as readdir2, readFile as readFile7, realpath as realpath2, rename, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
+import os6 from "node:os";
+import path11 from "node:path";
+import { setTimeout as delay2 } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 
 // src/shared/assistant/wire.ts
-import { createConnection } from "net";
-import { homedir } from "os";
-import path8 from "path";
+import { createConnection } from "node:net";
+import { homedir } from "node:os";
+import path8 from "node:path";
 function assistantSocketPath(home = process.env.OHMYC_HOME) {
   return path8.join(home || path8.join(homedir(), ".config", "ohmyc"), "assistant-events.sock");
 }
@@ -2471,10 +2471,10 @@ function sendAssistantEvents(socketPath, events, timeoutMs) {
 }
 
 // src/shared/collectors/lock.ts
-import { createHash as createHash3, randomUUID } from "crypto";
-import { link, mkdir, readFile as readFile5, unlink, writeFile } from "fs/promises";
-import path9 from "path";
-import { setTimeout as delay } from "timers/promises";
+import { createHash as createHash3, randomUUID } from "node:crypto";
+import { link, mkdir, readFile as readFile5, unlink, writeFile } from "node:fs/promises";
+import path9 from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 function lockPath(home, key) {
   return path9.join(home, "collectors", createHash3("sha256").update(key).digest("hex"), "lock");
 }
@@ -2581,9 +2581,9 @@ async function withSessionLock(home, key, action, waitMs = 300) {
 }
 
 // src/agents/antigravity/transcript.ts
-import { readFile as readFile6 } from "fs/promises";
-import os5 from "os";
-import path10 from "path";
+import { readFile as readFile6 } from "node:fs/promises";
+import os5 from "node:os";
+import path10 from "node:path";
 function isStepIndex(value) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
@@ -2863,9 +2863,9 @@ async function runAntigravityHook(input, home, archive) {
 }
 
 // src/shared/collectors/journal.ts
-import { createHash as createHash4, randomUUID as randomUUID3 } from "crypto";
-import { link as link2, mkdir as mkdir3, open as open2, readdir as readdir3, readFile as readFile8, rename as rename2, unlink as unlink3 } from "fs/promises";
-import path12 from "path";
+import { createHash as createHash4, randomUUID as randomUUID3 } from "node:crypto";
+import { link as link2, mkdir as mkdir3, open as open2, readdir as readdir3, readFile as readFile8, rename as rename2, unlink as unlink3 } from "node:fs/promises";
+import path12 from "node:path";
 
 // src/shared/collectors/state.ts
 var HOSTS = ["cursor", "grok", "kimi", "zcode", "antigravity"];
