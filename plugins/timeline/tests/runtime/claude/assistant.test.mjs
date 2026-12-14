@@ -25,7 +25,28 @@ describe('Claude assistant bridge', () => {
     expect(shared.PermissionRequest).toBeUndefined()
   })
 
-  it('runs the detached observer from the built Claude hook and reports an interrupt', async () => {
+  it.each([
+    { title: 'workspace-1', rows: [] },
+    {
+      title: 'Latest AI title',
+      rows: [
+        { type: 'ai-title', aiTitle: 'Earlier AI title' },
+        { type: 'ai-title', aiTitle: 'Latest AI title' },
+        { type: 'ai-title', aiTitle: ' ' },
+        { type: 'custom-title', customTitle: 'Other session', sessionId: '018bcfe5-6800-7000-8000-000000000003' },
+        { type: 'custom-title', customTitle: 'Child', isSidechain: true },
+      ],
+    },
+    {
+      title: 'Renamed session',
+      rows: [
+        { type: 'custom-title', customTitle: 'First name' },
+        { type: 'custom-title', customTitle: 'Renamed session' },
+        { type: 'ai-title', aiTitle: 'Later AI title' },
+        { type: 'custom-title', customTitle: null },
+      ],
+    },
+  ])('reports an interrupt with title $title from the built Claude hook', async ({ title, rows }) => {
     const root = path.resolve(import.meta.dirname, '../../..')
     const home = mkdtempSync('/tmp/claude-hook-')
     const sessionId = '018bcfe5-6800-7000-8000-000000000001'
@@ -40,9 +61,10 @@ describe('Claude assistant bridge', () => {
       })
       mkdirSync(path.join(home, 'sessions'))
       writeFileSync(path.join(home, 'sessions', process.pid + '.json'), JSON.stringify({
-        kind: 'interactive', sessionId, pid: process.pid, startedAt: 1,
+        kind: 'interactive', sessionId, pid: process.pid, startedAt: 1, name: 'workspace-1', nameSource: 'derived',
       }))
-      writeFileSync(file, JSON.stringify({ ...prompt, sessionId, promptId }) + '\n')
+      const transcript = [{ ...prompt, sessionId, promptId }, ...rows.map(row => ({ sessionId, ...row }))]
+      writeFileSync(file, transcript.map(row => JSON.stringify(row)).join('\n') + '\n')
       const manifest = JSON.parse(readFileSync(path.join(root, 'hooks/claude/hooks.json'), 'utf8'))
       execFileSync('sh', ['-c', manifest.hooks.Interrupt[0].hooks[0].command], {
         cwd: home,
@@ -51,7 +73,7 @@ describe('Claude assistant bridge', () => {
       })
       await vi.waitFor(() => expect(received).toMatch(/\n$/), { timeout: 3000 })
       expect(JSON.parse(received)).toMatchObject({
-        v: 1, type: 'turnFinished', outcome: 'interrupted', key: { agent: 'claude', sessionId },
+        v: 1, type: 'turnFinished', outcome: 'interrupted', key: { agent: 'claude', sessionId }, title,
         turnOrder: { turnId: promptId, hostStartedAtMs: Date.parse(at) },
       })
     } finally {
