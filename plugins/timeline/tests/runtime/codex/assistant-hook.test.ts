@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { once } from 'node:events'
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { createServer } from 'node:net'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 
 import {
   afterEach,
@@ -85,31 +87,66 @@ describe('Codex assistant hook process', () => {
 
   const prompt = JSON.stringify({ ...base, hook_event_name: 'UserPromptSubmit', turn_id: TURN, prompt: 'Fix the panel\nplease' })
 
-  it('writes frames to the OhMyC socket, titled from the prompt when Codex has no name yet', async () => {
+  function tempHome() {
     // Short path: Unix socket paths are limited to about 100 bytes.
     const home = mkdtempSync('/tmp/ohmyc-hook-')
     dirs.push(home)
-    const received = new Promise<string>((resolve) => {
-      const server = createServer((socket) => {
-        let data = ''
-        socket.on('data', chunk => (data += chunk))
-        socket.on('end', () => {
-          server.close()
-          resolve(data)
-        })
-      })
-      server.listen(path.join(home, 'assistant-events.sock'))
+    return home
+  }
+
+  async function receive(home: string, input: string) {
+    let data = ''
+    const server = createServer(socket => {
+      socket.setEncoding('utf8').on('data', chunk => { data += chunk })
     })
-    const result = await run(home, prompt)
-    expect(result).toEqual({ code: 0, stdout: '' })
-    const lines = (await received).trim().split('\n').map(line => JSON.parse(line))
+    server.listen(path.join(home, 'assistant-events.sock'))
+    await once(server, 'listening')
+    try {
+      expect(await run(home, input)).toEqual({ code: 0, stdout: '' })
+    } finally {
+      await new Promise<void>(resolve => server.close(() => resolve()))
+    }
+    return data.trim().split('\n').map(line => JSON.parse(line))
+  }
+
+  it.each([
+    { hook: 'UserPromptSubmit', name: 'Renamed thread', expected: 'Renamed thread' },
+    { hook: 'PreModelRequest', name: 'Renamed thread', expected: 'Renamed thread' },
+    { hook: 'Stop', name: 'Renamed thread', expected: 'Renamed thread' },
+    { hook: 'PreModelRequest', name: null, expected: 'Original title' },
+    { hook: 'Stop', name: '', expected: 'Original title' },
+    { hook: 'UserPromptSubmit', name: 'Other thread', id: 'other', expected: 'Latest prompt' },
+  ])('reports $expected on $hook with stored name $name', async ({ hook, name, id, expected }) => {
+    const home = tempHome()
+    const codex = path.join(home, 'codex')
+    mkdirSync(codex)
+    const db = new DatabaseSync(path.join(codex, 'state_5.sqlite'))
+    try {
+      db.exec('CREATE TABLE threads (id TEXT PRIMARY KEY, name TEXT, title TEXT)')
+      db.prepare('INSERT INTO threads VALUES (?, ?, ?)').run(id ?? SESSION, name, 'Original title')
+    } finally {
+      db.close()
+    }
+
+    const events = await receive(home, JSON.stringify({
+      ...base, hook_event_name: hook, turn_id: TURN,
+      ...(hook === 'UserPromptSubmit' ? { prompt: 'Latest prompt\nmore' } : {}),
+    }))
+    const types = ['sessionReported']
+    if (hook === 'PreModelRequest') types.push('turnStarted')
+    if (hook === 'Stop') types.push('turnFinished')
+    expect(events.map(event => event.type)).toEqual(types)
+    expect(events.map(event => event.title)).toEqual(types.map(() => expected))
+  })
+
+  it('writes frames to the OhMyC socket, titled from the prompt when Codex has no name yet', async () => {
+    const lines = await receive(tempHome(), prompt)
     expect(lines.map(line => line.type)).toEqual(['sessionReported'])
     expect(lines[0]).toMatchObject({ v: 1, title: 'Fix the panel', key: { agent: 'codex', sessionId: SESSION } })
   })
 
   it('exits quietly when OhMyC is not listening or the payload is not JSON', async () => {
-    const home = mkdtempSync('/tmp/ohmyc-hook-')
-    dirs.push(home)
+    const home = tempHome()
     expect(await run(home, prompt)).toEqual({ code: 0, stdout: '' })
     expect(await run(home, 'not json')).toEqual({ code: 0, stdout: '' })
   })

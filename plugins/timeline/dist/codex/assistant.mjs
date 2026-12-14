@@ -81,13 +81,14 @@ function frames(input, now, title = "") {
   }];
 }
 var firstLine = (value) => text(value).split("\n")[0].slice(0, TITLE_MAX);
-async function threadTitle(sessionId, codexHome) {
+function threadTitle(sessionId, codexHome) {
   try {
     const versions = readdirSync(codexHome).map((name) => /^state_(\d+)\.sqlite$/.exec(name)).filter((match) => match !== null).sort((a, b) => Number(a[1]) - Number(b[1]));
     const latest = versions.at(-1);
     if (!latest) return "";
-    const { DatabaseSync } = await import("sqlite");
-    const db = new DatabaseSync(path2.join(codexHome, latest[0]), { readOnly: true });
+    const sqlite = process.getBuiltinModule?.("node:sqlite");
+    if (!sqlite) return "";
+    const db = new sqlite.DatabaseSync(path2.join(codexHome, latest[0]), { readOnly: true });
     try {
       const row = db.prepare("SELECT COALESCE(NULLIF(name, ''), title) AS title FROM threads WHERE id = ?").get(sessionId);
       return firstLine(row?.title);
@@ -104,7 +105,7 @@ async function main() {
   for await (const chunk of process.stdin) input += chunk;
   const payload = object(JSON.parse(input));
   const home = process.env.HOME || homedir2();
-  const title = await threadTitle(text(payload?.session_id), process.env.CODEX_HOME || path2.join(home, ".codex")) || firstLine(payload?.prompt);
+  const title = threadTitle(text(payload?.session_id), process.env.CODEX_HOME || path2.join(home, ".codex")) || firstLine(payload?.prompt);
   const out = frames(payload, Date.now(), title);
   if (!out.length) return;
   await sendAssistantEvents(assistantSocketPath(), out, DEADLINE_MS);
