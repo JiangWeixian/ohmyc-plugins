@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import path from 'node:path'
 import { describe, expect, it, vi } from 'vitest'
-import { pendingTool, promptTurn, stopProgress, toolDecision } from '../../../src/agents/claude/transcript'
+import { paneTitle, pendingTool, promptTurn, stopProgress, toolDecision } from '../../../src/agents/claude/transcript'
 
 const at = '2026-12-13T10:10:05.254Z'
 const prompt = { sessionId: 'a', type: 'user', promptId: 'p', timestamp: at, message: { content: 'test' } }
@@ -28,6 +28,11 @@ describe('Claude assistant bridge', () => {
   it.each([
     { title: 'workspace-1', rows: [] },
     {
+      title: 'User title',
+      host: { name: 'User title', nameSource: 'user' },
+      rows: [{ type: 'ai-title', aiTitle: 'AI title' }],
+    },
+    {
       title: 'Latest AI title',
       rows: [
         { type: 'ai-title', aiTitle: 'Earlier AI title' },
@@ -35,6 +40,7 @@ describe('Claude assistant bridge', () => {
         { type: 'ai-title', aiTitle: ' ' },
         { type: 'custom-title', customTitle: 'Other session', sessionId: '018bcfe5-6800-7000-8000-000000000003' },
         { type: 'custom-title', customTitle: 'Child', isSidechain: true },
+        { type: 'custom-title', customTitle: 'Agent', agentId: 'child' },
       ],
     },
     {
@@ -46,7 +52,7 @@ describe('Claude assistant bridge', () => {
         { type: 'custom-title', customTitle: null },
       ],
     },
-  ])('reports an interrupt with title $title from the built Claude hook', async ({ title, rows }) => {
+  ])('reports an interrupt with title $title from the built Claude hook', async ({ title, rows, host }) => {
     const root = path.resolve(import.meta.dirname, '../../..')
     const home = mkdtempSync('/tmp/claude-hook-')
     const sessionId = '018bcfe5-6800-7000-8000-000000000001'
@@ -61,7 +67,7 @@ describe('Claude assistant bridge', () => {
       })
       mkdirSync(path.join(home, 'sessions'))
       writeFileSync(path.join(home, 'sessions', process.pid + '.json'), JSON.stringify({
-        kind: 'interactive', sessionId, pid: process.pid, startedAt: 1, name: 'workspace-1', nameSource: 'derived',
+        kind: 'interactive', sessionId, pid: process.pid, startedAt: 1, name: 'workspace-1', nameSource: 'derived', ...host,
       }))
       const transcript = [{ ...prompt, sessionId, promptId }, ...rows.map(row => ({ sessionId, ...row }))]
       writeFileSync(file, transcript.map(row => JSON.stringify(row)).join('\n') + '\n')
@@ -78,6 +84,28 @@ describe('Claude assistant bridge', () => {
       })
     } finally {
       server.close()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('refreshes the pane title after startup and keeps it across transcript gaps', () => {
+    const home = mkdtempSync('/tmp/claude-title-')
+    try {
+      const file = path.join(home, 'a.jsonl')
+      const title = paneTitle('a', file)
+      const host = { name: 'workspace-1', nameSource: 'derived' }
+      const append = row => appendFileSync(file, JSON.stringify({ sessionId: 'a', ...row }) + '\n')
+      expect(title(host)).toBe('workspace-1')
+      append({ type: 'ai-title', aiTitle: 'AI title' })
+      expect(title(host)).toBe('AI title')
+      append({ type: 'custom-title', customTitle: 'Renamed' })
+      append({ type: 'ai-title', aiTitle: 'Later title' })
+      expect(title(host)).toBe('Renamed')
+      rmSync(file)
+      expect(title(host)).toBe('Renamed')
+      expect(title({ name: 'New name', nameSource: 'user' })).toBe('New name')
+      expect(title(host)).toBe('New name')
+    } finally {
       rmSync(home, { recursive: true, force: true })
     }
   })

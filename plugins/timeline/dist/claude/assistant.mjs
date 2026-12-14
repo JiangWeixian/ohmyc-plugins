@@ -71,6 +71,9 @@ async function locateTmuxPane(pane, pid) {
 function object(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
 }
+function text(value) {
+  return typeof value === "string" && value.trim() ? value : void 0;
+}
 
 // src/agents/claude/transcript.ts
 import { closeSync, fstatSync, openSync, readSync } from "fs";
@@ -109,6 +112,25 @@ function transcriptAt(file, offset) {
 }
 function mainRow(row, sessionId) {
   return row.sessionId === sessionId && !row.isSidechain;
+}
+function sessionTitle(rows, sessionId, host, known = {}) {
+  for (const row of rows) {
+    if (!mainRow(row, sessionId) || row.agentId || row.agent_id) continue;
+    if (row.type === "custom-title") known.custom = text(row.customTitle)?.trim() ?? known.custom;
+    if (row.type === "ai-title") known.ai = text(row.aiTitle)?.trim() ?? known.ai;
+  }
+  const name = text(host.name)?.trim();
+  if (host.nameSource === "user" && name) known.custom = name;
+  return known.custom ?? known.ai ?? name;
+}
+function paneTitle(sessionId, file) {
+  const known = {};
+  let offset;
+  return (host) => {
+    const chunk = file ? transcriptAt(file, offset) : void 0;
+    offset = chunk?.offset;
+    return sessionTitle(chunk?.rows ?? [], sessionId, host, known);
+  };
 }
 function promptTurn(rows, sessionId, promptId) {
   if (!promptId) return;
@@ -209,14 +231,16 @@ function write(socket, event) {
 async function finishHook(info, outcome, occurredAtMs) {
   const deadline = Date.now() + 1500;
   do {
-    const order = promptTurn(transcriptAt(info.file)?.rows ?? [], info.key.sessionId, info.promptId);
+    const rows = transcriptAt(info.file)?.rows ?? [];
+    const order = promptTurn(rows, info.key.sessionId, info.promptId);
     if (order) {
+      const title = sessionTitle(rows, info.key.sessionId, current(info) ?? info);
       return sendAssistantEvents(endpoint, [{
         type: "turnFinished",
         eventId: `claude:finish:${info.key.sessionId}:${order.turnId}`,
         key: info.key,
         turnOrder: order,
-        title: info.title,
+        title,
         cwd: info.cwd,
         outcome,
         occurredAtMs
@@ -294,23 +318,25 @@ async function watchPermission(info) {
   }
 }
 async function bindPane(info) {
+  const title = paneTitle(info.key.sessionId, info.file);
   let socket;
   let refresh = 0;
   try {
-    for (let host = current(info); host; host = current(info)) {
+    while (current(info)) {
       if (!socket || socket.destroyed) {
         socket = await openAssistant();
         refresh = 0;
       }
       if (socket && Date.now() >= refresh) {
         const locator = (await locateTmuxPane(info.locator, info.pid))?.locator;
-        if (!locator || !current(info)) return;
+        const host = current(info);
+        if (!locator || !host) return;
         await write(socket, {
           type: "clientBound",
           eventId: `claude:bind:${info.pid}:${locator.boundAtMs}`,
           key: info.key,
           cwd: info.cwd,
-          title: host.name,
+          title: title(host),
           locator,
           occurredAtMs: locator.boundAtMs
         });
@@ -342,16 +368,18 @@ function hook(input) {
     pid,
     startedAt: host.startedAt,
     cwd: typeof input.cwd === "string" ? input.cwd : void 0,
-    title: typeof host.name === "string" ? host.name : void 0
+    name: text(host.name),
+    nameSource: text(host.nameSource)
   };
+  const supplied = input.transcript_path;
+  const file = typeof supplied === "string" && path3.isAbsolute(supplied) && path3.basename(supplied) === sessionId + ".jsonl" ? supplied : void 0;
   if (input.hook_event_name === "SessionStart") {
     if (typeof input.source !== "string" || !["startup", "resume", "clear"].includes(input.source)) return;
     const locator = tmuxPaneFromEnv(process.env);
-    if (locator) detach({ ...info, kind: "bind", locator });
+    if (locator) detach({ ...info, kind: "bind", locator, file });
     return;
   }
-  const file = input.transcript_path;
-  if (typeof file !== "string" || !path3.isAbsolute(file) || path3.basename(file) !== sessionId + ".jsonl") return;
+  if (!file) return;
   const promptId = input.prompt_id;
   if (typeof promptId !== "string" || !uuid.test(promptId)) return;
   if (input.hook_event_name === "StopFailure" || input.hook_event_name === "Interrupt") {
