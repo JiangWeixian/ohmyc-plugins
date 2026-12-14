@@ -453,6 +453,43 @@ describe('Kimi App repository installation', () => {
   })
 })
 
+it('packages the OpenCode v2 server and TUI as separate entrypoints', () => {
+  const root = path.resolve(import.meta.dirname, '../..')
+  const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'))
+  expect(pkg.main).toBe('dist/index.js')
+  expect(pkg.exports).toEqual({ '.': './index.js', './tui': './tui.js' })
+  expect(pkg.files).toEqual(expect.arrayContaining(['dist', 'index.js', 'tui.js']))
+  for (const entry of ['index.js', 'tui.js', 'dist/index.js', 'dist/tui.js']) {
+    expect(existsSync(path.join(root, entry))).toBe(true)
+  }
+})
+
+it('runs the installed Claude and Codex assistant hooks without the source tree', () => {
+  const plugin = path.resolve(import.meta.dirname, '../..')
+  const root = mkdtempSync(path.join(os.tmpdir(), 'timeline hooks '))
+  try {
+    for (const folder of ['dist', 'hooks']) {
+      cpSync(path.join(plugin, folder), path.join(root, folder), { recursive: true })
+    }
+    for (const agent of ['claude', 'codex']) {
+      const file = agent === 'claude' ? 'hooks/claude/hooks.json' : 'hooks/hooks.json'
+      const config = JSON.parse(readFileSync(path.join(root, file), 'utf8'))
+      const command = config.hooks.SessionStart[0].hooks[0].command
+      const entry = `dist/${agent}/assistant.mjs`
+      expect(command).toContain(entry)
+      expect(existsSync(path.join(root, entry))).toBe(true)
+      const env = { PATH: process.env.PATH, HOME: root, OHMYC_HOME: root,
+        [agent === 'claude' ? 'CLAUDE_PLUGIN_ROOT' : 'PLUGIN_ROOT']: root }
+      const output = execFileSync('sh', ['-c', command], {
+        cwd: root, env, input: '{}', encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      expect(output).toBe('')
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
 describe('Antigravity plugin installation', () => {
   it('records native turns and invoked skills from installed hooks', () => {
     const pluginRoot = path.resolve(import.meta.dirname, '../..')

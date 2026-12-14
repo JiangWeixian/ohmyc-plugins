@@ -10,7 +10,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import type { ParsedSessionData } from '@ohmyc/timeline/schema'
-import { codexReadSkills } from './agents/codex/skill'
+import { addCodexReadSkills } from './agents/codex/skill'
 import { parseCursorHook } from './agents/cursor/hooks'
 import { hydrateCursor } from './agents/cursor/transcript'
 import { parseGrokHook } from './agents/grok/hooks'
@@ -18,7 +18,7 @@ import { hydrateGrok } from './agents/grok/session'
 import { parseZcodeHook } from './agents/zcode/hooks'
 import { parseKimiHook } from './agents/kimi/hooks'
 import { hydrateKimi } from './agents/kimi/session'
-import { parseAntigravityHook } from './agents/antigravity/hooks'
+import { runAntigravityHook } from './agents/antigravity/hooks'
 import { detectHost } from './shared/collectors/identity'
 import { ingestEvents, replayPending } from './shared/collectors/ingest-event'
 import type { CollectorEvent, Host } from './shared/collectors/types'
@@ -90,11 +90,6 @@ async function runDiskMode(sessionId: string, transcriptPath: string, agentName:
   }
 }
 
-function addCodexReadSkills(data: ParsedSessionData): void {
-  const skills = codexReadSkills(data.transcriptPath)
-  if (skills.length) data.skills = [...new Set([...(data.skills ?? []), ...skills])]
-}
-
 const transcriptUsageAgents = new Set(['claude', 'claude-cli', 'codex'])
 
 function applyTranscriptUsage(data: ParsedSessionData): void {
@@ -144,26 +139,19 @@ function collectorHome(): string {
   return process.env.OHMYC_HOME ?? path.join(os.homedir(), '.config', 'ohmyc')
 }
 
-function grokHome(): string {
-  return process.env.GROK_HOME ?? path.join(os.homedir(), '.grok')
-}
-
 function hydrate(events: readonly CollectorEvent[]): Promise<readonly CollectorEvent[]> {
   const agent = events[0]?.agent
   if (agent === 'cursor') return hydrateCursor(events)
-  if (agent === 'grok') return hydrateGrok(events, grokHome())
-  if (agent === 'kimi') return hydrateKimi(events, process.env.KIMI_CODE_HOME ?? path.join(os.homedir(), '.kimi-code'))
+  if (agent === 'grok') return hydrateGrok(events)
+  if (agent === 'kimi') return hydrateKimi(events)
   return Promise.resolve([])
 }
 
-async function parseHook(host: Host, input: unknown): Promise<CollectorEvent[]> {
-  const observedAt = Date.now()
-  if (host === 'antigravity') return parseAntigravityHook(input, observedAt)
-  if (host === 'zcode') return parseZcodeHook(input, observedAt)
-  if (host === 'kimi') return parseKimiHook(input, observedAt)
-  return host === 'cursor'
-    ? parseCursorHook(input, observedAt)
-    : parseGrokHook(input, observedAt)
+const hookParsers = {
+  cursor: parseCursorHook,
+  grok: parseGrokHook,
+  kimi: parseKimiHook,
+  zcode: parseZcodeHook,
 }
 
 async function withCollectorWriter(
@@ -191,15 +179,14 @@ async function runHookMode(requestedHost: string): Promise<void> {
     ? detectHost(input, process.env)
     : requestedHost as Host
   if (!host) fail('unable to detect native hook host')
-  const events = await parseHook(host, input)
-  if (events.length > 0) {
-    await withCollectorWriter(async write => {
-      await ingestEvents(events, { home: collectorHome(), hydrate, write })
-    })
-  } else if (host !== 'antigravity') {
-    fail(`invalid ${host} hook payload`)
-  }
-  if (host === 'antigravity') process.stdout.write('{}\n')
+  const home = collectorHome()
+  const archive = (events: CollectorEvent[]) => withCollectorWriter(async write => {
+    await ingestEvents(events, { home, hydrate, write })
+  })
+  if (host === 'antigravity') return runAntigravityHook(input, home, archive)
+  const events = await hookParsers[host](input, Date.now())
+  if (!events.length) fail(`invalid ${host} hook payload`)
+  await archive(events)
 }
 
 async function runReplayMode(): Promise<void> {

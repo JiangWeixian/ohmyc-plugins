@@ -1,0 +1,217 @@
+import { spawn } from 'node:child_process'
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer, type Server } from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+
+const plugin = path.resolve(import.meta.dirname, '../../..')
+const A = '52e87c55-a3d1-4d18-85f5-01b101021042'
+const B = '669a43b6-4645-4875-8f99-7e0b94043bee'
+
+describe('Antigravity Desktop assistant hooks from the installed manifest', () => {
+  let tmp: string
+  let home: string
+  let ohmyc: string
+  let installed: string
+  let workspace: string
+  let received: unknown[]
+  let server: Server | undefined
+  const commands = JSON.parse(readFileSync(path.join(plugin, 'hooks.json'), 'utf8'))['ohmyc-timeline']
+
+  beforeEach(() => {
+    tmp = mkdtempSync(path.join(os.tmpdir(), 'agy-'))
+    home = path.join(tmp, 'home')
+    ohmyc = path.join(tmp, 'o')
+    workspace = path.join(tmp, 'workspace')
+    installed = path.join(home, '.gemini', 'config', 'plugins', 'ohmyc-timeline')
+    mkdirSync(installed, { recursive: true })
+    mkdirSync(ohmyc)
+    cpSync(path.join(plugin, 'hooks.json'), path.join(installed, 'hooks.json'))
+    cpSync(path.join(plugin, 'dist'), path.join(installed, 'dist'), { recursive: true })
+    received = []
+  })
+
+  async function closeSocket() {
+    const current = server
+    server = undefined
+    if (current) await new Promise<void>((resolve, reject) =>
+      current.close(error => error ? reject(error) : resolve()))
+  }
+
+  afterEach(async () => {
+    await closeSocket()
+    rmSync(tmp, { recursive: true, force: true })
+  })
+
+  async function listen() {
+    const listener = createServer(socket => {
+      socket.setEncoding('utf8')
+      let buffer = ''
+      socket.on('data', chunk => { buffer += chunk })
+      socket.on('end', () => {
+        expect(buffer).toMatch(/\n$/)
+        received.push(...buffer.trimEnd().split('\n').map(line => JSON.parse(line)))
+      })
+    })
+    server = listener
+    await new Promise<void>((resolve, reject) => {
+      listener.once('error', reject)
+      listener.listen(path.join(ohmyc, 'assistant-events.sock'), resolve)
+    })
+  }
+
+  function transcript(id: string, host = 'antigravity') {
+    return path.join(home, '.gemini', host, 'brain', id, '.system_generated', 'logs', 'transcript.jsonl')
+  }
+
+  function writeTranscript(file: string, ...rows: object[]) {
+    mkdirSync(path.dirname(file), { recursive: true })
+    writeFileSync(file, rows.map(row => JSON.stringify(row)).join('\n') + '\n')
+  }
+
+  function user(step: number, time: number, prompt: string) {
+    return {
+      step_index: step, created_at: new Date(time).toISOString(),
+      type: 'USER_INPUT', source: 'USER_EXPLICIT', status: 'DONE',
+      content: `<USER_REQUEST>\n${prompt}\n</USER_REQUEST>`,
+    }
+  }
+
+  function response(step: number, time: number) {
+    return {
+      step_index: step, created_at: new Date(time).toISOString(),
+      type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE',
+      input_tokens: 12, output_tokens: 4, cache_read_tokens: 30, model: 'gemini',
+    }
+  }
+
+  async function hook(id: string, name: 'PreInvocation' | 'Stop', lastUserInput: string, fields: object = {}) {
+    const payload = {
+      hookEventName: name, cwd: workspace, workspacePaths: [workspace],
+      conversationId: id.toUpperCase(), rootConversationId: id, transcriptPath: transcript(id),
+      lastUserInput,
+      ...(name === 'Stop' ? { executionNum: 0, terminationReason: 'NO_TOOL_CALL', fullyIdle: true } :
+        { initialNumSteps: 1, invocationNum: 0 }),
+      ...fields,
+    }
+    const result = await new Promise<{ code: number | null, stdout: string, stderr: string }>((resolve, reject) => {
+      const child = spawn('sh', ['-c', commands[name][0].command], {
+        cwd: installed, env: { ...process.env, HOME: home, OHMYC_HOME: ohmyc },
+      })
+      let stdout = ''
+      let stderr = ''
+      child.stdout.setEncoding('utf8').on('data', chunk => { stdout += chunk })
+      child.stderr.setEncoding('utf8').on('data', chunk => { stderr += chunk })
+      child.on('error', reject)
+      child.on('close', code => resolve({ code, stdout, stderr }))
+      child.stdin.end(JSON.stringify(payload))
+    })
+    expect(result.code, result.stderr).toBe(0)
+    expect(result.stdout).toBe('{}\n')
+  }
+
+  it('sends matching v1 frames once per turn, while archiving historical token steps', async () => {
+    await listen()
+    const time = Date.now() - 1000
+    const historical = user(7, time - 600_000, 'Old question')
+    const olderResponse = response(8, time - 590_000)
+    const a = user(20, time, 'Question A')
+    const b = user(1, time + 1, 'Question B')
+    writeTranscript(transcript(A), historical, olderResponse, a)
+    writeTranscript(transcript(B), b)
+
+    await hook(A, 'PreInvocation', 'Question A')
+    await hook(A, 'PreInvocation', 'Question A')
+    await hook(B, 'PreInvocation', 'Question B')
+    await hook(A, 'PreInvocation', 'Question A', { invocationNum: 1 })
+    writeTranscript(transcript(B), b, response(2, time + 2))
+    await hook(B, 'Stop', 'Question B')
+    writeTranscript(transcript(A), historical, olderResponse, a, response(21, time + 3))
+    await hook(A, 'Stop', 'Question A', { fullyIdle: false })
+    await hook(A, 'Stop', 'Question A', { executionNum: 1, continuationActive: true })
+    await hook(A, 'Stop', 'Question A')
+
+    const expected = (id: string, type: string, started: number, turnId: string, outcome?: string) => ({
+      v: 1, key: { agent: 'antigravity', sessionId: id }, type,
+      eventId: `antigravity:${type}:${id}:${started}:${turnId}`,
+      turnOrder: { hostStartedAtMs: started, turnId },
+      occurredAtMs: outcome ? expect.any(Number) : started,
+      ...(outcome ? { outcome } : {}),
+    })
+    expect(received).toEqual([
+      expected(A, 'turnStarted', time, 'step:0000000000000020'),
+      expected(B, 'turnStarted', time + 1, 'step:0000000000000001'),
+      expected(B, 'turnFinished', time + 1, 'step:0000000000000001', 'replied'),
+      expected(A, 'turnFinished', time, 'step:0000000000000020', 'replied'),
+    ])
+    const db = new DatabaseSync(path.join(ohmyc, 'timeline.db'), { readOnly: true })
+    try {
+      const rows = db.prepare('SELECT turns, tokens_input, tokens_output, tokens_cached FROM sessions ORDER BY turns').all()
+      expect(rows).toEqual([
+        { turns: 1, tokens_input: 12, tokens_output: 4, tokens_cached: 30 },
+        { turns: 2, tokens_input: 24, tokens_output: 8, tokens_cached: 60 },
+      ])
+    } finally {
+      db.close()
+    }
+  })
+
+  it('keeps failures and interruptions paired and drops unmatched, stale and foreign hooks', async () => {
+    const time = Date.now() - 1000
+    const a = user(1, time, 'Native prompt')
+    const old = user(1, time - 600_000, 'Old prompt')
+    writeTranscript(transcript(A), a)
+    writeTranscript(transcript(B), old)
+    await listen()
+    await hook(A, 'Stop', 'Native prompt', { terminationReason: 'ERROR', error: 'native failure' })
+    await hook(A, 'PreInvocation', 'Native prompt', { rootConversationId: B })
+    await hook(A, 'PreInvocation', 'Native prompt', { rootConversationId: undefined })
+    const cliTranscript = transcript(A, 'antigravity-cli')
+    writeTranscript(cliTranscript, a)
+    await hook(A, 'PreInvocation', 'Native prompt', { transcriptPath: cliTranscript })
+    await hook(B, 'PreInvocation', 'Old prompt')
+    await hook(A, 'PreInvocation', 'Native prompt')
+    await hook(A, 'Stop', 'Different prompt', { terminationReason: 'ERROR' })
+    await hook(A, 'Stop', 'Native prompt', { terminationReason: 'ERROR', error: 'native failure' })
+    const next = user(3, time + 1, 'Cancel this')
+    writeTranscript(transcript(A), a, next)
+    await hook(A, 'PreInvocation', 'Cancel this')
+    await hook(A, 'Stop', 'Cancel this', { terminationReason: 'USER_CANCELED' })
+    expect(received).toMatchObject([
+      { type: 'turnStarted', key: { sessionId: A }, turnOrder: { hostStartedAtMs: time } },
+      { type: 'turnFinished', key: { sessionId: A }, turnOrder: { hostStartedAtMs: time }, outcome: 'failed' },
+      { type: 'turnStarted', key: { sessionId: A }, turnOrder: { hostStartedAtMs: time + 1 } },
+      { type: 'turnFinished', key: { sessionId: A }, turnOrder: { hostStartedAtMs: time + 1 }, outcome: 'interrupted' },
+    ])
+  })
+
+  it('keeps SQLite ingestion working with an absent socket and suppresses ambiguous Stop hooks', async () => {
+    const time = Date.now() - 1000
+    const a = user(1, time, 'Native prompt')
+    writeTranscript(transcript(A), a)
+    await hook(A, 'PreInvocation', 'Native prompt')
+    writeTranscript(transcript(A), a, response(2, time + 1))
+    await hook(A, 'Stop', 'Native prompt')
+    await listen()
+    await hook(A, 'Stop', 'Native prompt')
+    await hook(A, 'PreInvocation', 'Native prompt')
+    mkdirSync(path.join(workspace, '.agents'), { recursive: true })
+    writeFileSync(path.join(workspace, '.agents', 'hooks.json'), JSON.stringify({
+      'continue-after-stop': { Stop: [{ command: './continue' }] },
+    }))
+    const b = user(3, time + 2, 'Second prompt')
+    writeTranscript(transcript(A), a, response(2, time + 1), b)
+    await hook(A, 'PreInvocation', 'Second prompt')
+    writeTranscript(transcript(A), a, response(2, time + 1), b, response(4, time + 3))
+    await hook(A, 'Stop', 'Second prompt')
+    expect(received).toEqual([])
+    const db = new DatabaseSync(path.join(ohmyc, 'timeline.db'), { readOnly: true })
+    try {
+      expect(db.prepare('SELECT turns, tokens_input FROM sessions').get()).toEqual({ turns: 2, tokens_input: 24 })
+    } finally {
+      db.close()
+    }
+  })
+})

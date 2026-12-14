@@ -1,14 +1,9 @@
 import { createHash } from 'node:crypto'
 import type { CollectorEvent, Host } from './types'
+import { object } from '../payload'
 
 function hasText(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0
-}
-
-function fields(input: unknown): Record<string, unknown> {
-  return input !== null && typeof input === 'object'
-    ? input as Record<string, unknown>
-    : {}
 }
 
 export function sessionKey(agent: Host, nativeSessionId: string): string {
@@ -16,7 +11,9 @@ export function sessionKey(agent: Host, nativeSessionId: string): string {
   return `${agent}:${nativeSessionId}`
 }
 
-export function eventKey(event: Omit<CollectorEvent, 'eventId' | 'observedAt'>): string {
+export type SemanticEvent = Omit<CollectorEvent, 'eventId' | 'observedAt'>
+
+export function eventKey(event: SemanticEvent): string {
   const canonical = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(canonical)
     if (value && typeof value === 'object') return Object.fromEntries(
@@ -29,8 +26,21 @@ export function eventKey(event: Omit<CollectorEvent, 'eventId' | 'observedAt'>):
   return createHash('sha256').update(JSON.stringify(canonical(event))).digest('hex')
 }
 
+export function createEvent(
+  semantic: SemanticEvent,
+  observedAt: number,
+  identity?: Record<string, unknown>,
+): CollectorEvent {
+  return { ...semantic, eventId: eventKey(identity ? { ...semantic, ...identity } : semantic), observedAt }
+}
+
+export function withoutIdentity(source: CollectorEvent): SemanticEvent {
+  const { eventId: _eventId, observedAt: _observedAt, ...semantic } = source
+  return semantic
+}
+
 export function detectHost(input: unknown, env: NodeJS.ProcessEnv): Host | null {
-  const payload = fields(input)
+  const payload = object(input) ?? {}
   if (hasText(env.ZCODE_SESSION_ID) && hasText(payload.sessionId) && hasText(payload.hookEventName)) {
     return env.ZCODE_SESSION_ID === payload.sessionId
       && payload.session_id === payload.sessionId

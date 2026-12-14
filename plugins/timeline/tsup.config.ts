@@ -1,7 +1,11 @@
 import { defineConfig } from 'tsup'
 
 export default defineConfig({
-  entry: ['src/ingest.ts'],
+  entry: {
+    ingest: 'src/ingest.ts',
+    'claude/assistant': 'src/agents/claude/assistant.ts',
+    'codex/assistant': 'src/agents/codex/assistant.ts',
+  },
   format: ['esm'],
   splitting: false,
   clean: false,

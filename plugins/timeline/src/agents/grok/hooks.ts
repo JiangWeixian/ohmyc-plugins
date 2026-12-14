@@ -1,9 +1,7 @@
 import { grokReadSkill } from './skill'
-import { eventKey } from '../../shared/collectors/identity'
+import { createEvent, type SemanticEvent } from '../../shared/collectors/identity'
 import type { CollectorEvent } from '../../shared/collectors/types'
-
-type Payload = Record<string, unknown>
-type SemanticEvent = Omit<CollectorEvent, 'eventId' | 'observedAt'>
+import { object, text } from '../../shared/payload'
 
 const compatibilityEvents: Record<string, string> = {
   SessionStart: 'session_start',
@@ -23,32 +21,10 @@ const confirms = new Set([
   'post_tool_use', 'post_tool_use_failure', 'stop', 'stop_failure', 'stop_cancelled',
 ])
 
-function object(value: unknown): Payload | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Payload
-    : null
-}
-
-function text(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim().length > 0 ? value : undefined
-}
-
 function sourceTime(value: unknown): number | undefined {
   if (typeof value !== 'string') return undefined
   const parsed = Date.parse(value)
   return Number.isFinite(parsed) ? parsed : undefined
-}
-
-function createEvent(
-  semantic: SemanticEvent,
-  observedAt: number,
-  identity: Record<string, unknown> = {},
-): CollectorEvent {
-  return {
-    ...semantic,
-    eventId: eventKey({ ...semantic, ...identity }),
-    observedAt,
-  }
 }
 
 export function parseGrokHook(input: unknown, observedAt: number): CollectorEvent[] {

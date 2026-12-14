@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import {
   chmodSync,
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -37,7 +38,7 @@ function writeTranscript(dir: string, sessionId: string, lines: readonly string[
   return filePath
 }
 
-describe('ingest-codex.sh', () => {
+describe('codex/ingest.sh', () => {
   let tmpDir: string
   let capturePath: string
   let pluginHook: string
@@ -46,13 +47,9 @@ describe('ingest-codex.sh', () => {
     tmpDir = mkdtempSync(path.join(os.tmpdir(), 'codex-hook-test-'))
 
     const tempPluginDir = path.join(tmpDir, 'plugin')
-    mkdirSync(path.join(tempPluginDir, 'hooks'), { recursive: true })
+    cpSync(path.resolve(import.meta.dirname, '../../../hooks'), path.join(tempPluginDir, 'hooks'), { recursive: true })
     mkdirSync(path.join(tempPluginDir, 'dist'), { recursive: true })
-
-    const realHook = readFileSync(path.resolve(import.meta.dirname, '../../../hooks/ingest-codex.sh'), 'utf8')
-    pluginHook = path.join(tempPluginDir, 'hooks/ingest-codex.sh')
-    writeFileSync(pluginHook, realHook)
-    chmodSync(pluginHook, 0o755)
+    pluginHook = path.join(tempPluginDir, 'hooks/codex/ingest.sh')
 
     capturePath = path.join(tmpDir, 'captured.json')
     const stub = 'import { writeFileSync } from \'node:fs\';\n'

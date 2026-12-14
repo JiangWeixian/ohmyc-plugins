@@ -7,6 +7,70 @@
           {
             "type": "command",
             "command": "sh -c '\"${PLUGIN_ROOT:-${CLAUDE_PLUGIN_ROOT}}/hooks/shared/ingest-stop.sh\"'"
+          },
+          {
+            "type": "command",
+            "command": "sh -c 'if [ -n \"${PLUGIN_ROOT:-}\" ] && command -v node >/dev/null 2>&1; then node --no-warnings \"$PLUGIN_ROOT/dist/codex/assistant.mjs\"; fi; exit 0'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'if [ -n \"${PLUGIN_ROOT:-}\" ] && command -v node >/dev/null 2>&1; then node --no-warnings \"$PLUGIN_ROOT/dist/codex/assistant.mjs\"; fi; exit 0'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'if [ -n \"${PLUGIN_ROOT:-}\" ] && command -v node >/dev/null 2>&1; then node --no-warnings \"$PLUGIN_ROOT/dist/codex/assistant.mjs\"; fi; exit 0'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Interrupt": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'if [ -n \"${PLUGIN_ROOT:-}\" ] && command -v node >/dev/null 2>&1; then node --no-warnings \"$PLUGIN_ROOT/dist/codex/assistant.mjs\"; fi; exit 0'",
+            "timeout": 1
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'if [ -n \"${PLUGIN_ROOT:-}\" ] && command -v node >/dev/null 2>&1; then node --no-warnings \"$PLUGIN_ROOT/dist/codex/assistant.mjs\"; fi; exit 0'",
+            "timeout": 1
+          }
+        ]
+      }
+    ],
+    "PreModelRequest": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'if [ -n \"${PLUGIN_ROOT:-}\" ] && command -v node >/dev/null 2>&1; then node --no-warnings \"$PLUGIN_ROOT/dist/codex/assistant.mjs\"; fi; exit 0'",
+            "timeout": 5
           }
         ]
       }

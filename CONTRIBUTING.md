@@ -14,15 +14,16 @@ Install dependencies from the lockfile:
 bun install --frozen-lockfile
 ```
 
-Build both runtime outputs before testing packaging or local plugin installs:
+Build the runtime outputs before testing packaging or local plugin installs:
 
 ```bash
 cd plugins/timeline
 bun run build
 ```
 
-The build writes `dist/ingest.mjs` for Claude Code, Codex, Cursor, and Grok
-hooks, and `dist/index.js` for OpenCode.
+The build writes the Node hook entry `dist/ingest.mjs`, standalone
+`dist/{claude,codex}/assistant.mjs` hooks, and the OpenCode server and TUI
+entries `dist/index.js` and `dist/tui.js`.
 
 ## Local Agent Testing
 
@@ -97,11 +98,15 @@ grok plugin validate .
 
 ## Code Style
 
-Use TypeScript ESM, two-space indentation, single quotes, and no semicolons. Keep host-specific code separated: Node hook ingestion belongs in `src/ingest.ts`, and Bun/OpenCode plugin code belongs in `opencode.ts`.
+Use TypeScript ESM, two-space indentation, single quotes, and no semicolons.
+Keep each host's implementation in `src/agents/<agent>/`, including its
+`assistant.ts` when supported. Put code shared by multiple hosts in
+`src/shared/`. Keep the Node CLI and dispatch in `src/ingest.ts`, the OpenCode
+entry in `opencode.ts`, and host manifests and shell scripts in `hooks/`.
 
 ## Packaging Changes
 
-`dist/ingest.mjs` and `dist/index.js` are install-time runtime files. If you change build output, plugin manifests, marketplaces, hooks, or package contents, update or add tests in `tests/config/plugin.test.ts`.
+The files in `dist/` run directly from Git and npm installs. If you change build output, plugin manifests, marketplaces, hooks, or package contents, update or add tests in `tests/config/plugin.test.ts`.
 
 This repository uses Changesets. Add a `.changeset/*.md` file for meaningful user-facing package changes, including docs that affect installation or usage:
 

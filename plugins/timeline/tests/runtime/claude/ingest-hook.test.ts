@@ -1,6 +1,7 @@
 import { spawnSync } from 'node:child_process'
 import {
   chmodSync,
+  cpSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -51,7 +52,7 @@ function writeTranscript(dir: string, sessionId: string, lines: readonly string[
   return filePath
 }
 
-describe('ingest-claude.sh', () => {
+describe('claude/ingest.sh', () => {
   let tmpDir: string
   let fakeClaudeDir: string
   let capturePath: string
@@ -63,12 +64,8 @@ describe('ingest-claude.sh', () => {
     mkdirSync(fakeClaudeDir, { recursive: true })
 
     const tempPluginDir = path.join(tmpDir, 'plugin')
-    mkdirSync(path.join(tempPluginDir, 'hooks'), { recursive: true })
+    cpSync(path.resolve(import.meta.dirname, '../../../hooks'), path.join(tempPluginDir, 'hooks'), { recursive: true })
     mkdirSync(path.join(tempPluginDir, 'dist'), { recursive: true })
-
-    const realHook = readFileSync(path.resolve(import.meta.dirname, '../../../hooks/ingest-claude.sh'), 'utf8')
-    writeFileSync(path.join(tempPluginDir, 'hooks/ingest-claude.sh'), realHook)
-    chmodSync(path.join(tempPluginDir, 'hooks/ingest-claude.sh'), 0o755)
 
     capturePath = path.join(tmpDir, 'captured.json')
     const stub = 'import { writeFileSync } from \'node:fs\';\n'
@@ -83,7 +80,7 @@ describe('ingest-claude.sh', () => {
       + '}\n'
     writeFileSync(path.join(tempPluginDir, 'dist/ingest.mjs'), stub)
 
-    pluginHook = path.join(tempPluginDir, 'hooks/ingest-claude.sh')
+    pluginHook = path.join(tempPluginDir, 'hooks/claude/ingest.sh')
   })
 
   afterEach(() => {

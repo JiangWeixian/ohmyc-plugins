@@ -11,8 +11,8 @@ Collects local session data from **Claude Code**, **Codex**, **Cursor CLI**, **G
 
 | Agent | Integration | Data Source |
 |-------|-------------|-------------|
-| Claude Code | Stop hook via `hooks/hooks.json` and `hooks/ingest-claude.sh` | Claude JSONL transcripts in `~/.claude/projects/` |
-| Codex | Codex plugin manifest, default `hooks/hooks.json`, and `hooks/ingest-codex.sh` | Codex JSONL sessions in `~/.codex/sessions/` and `~/.codex/archived_sessions/` |
+| Claude Code | Stop hook via `hooks/hooks.json` and `hooks/claude/ingest.sh` | Claude JSONL transcripts in `~/.claude/projects/` |
+| Codex | Codex plugin manifest, default `hooks/hooks.json`, and `hooks/codex/ingest.sh` | Codex JSONL sessions in `~/.codex/sessions/` and `~/.codex/archived_sessions/` |
 | Cursor CLI | Native Cursor plugin hooks | Hook events plus the transcript path supplied by Cursor when available |
 | Grok Build | Native Grok plugin hooks | Hook events and the matching session files under `$GROK_HOME/sessions/` |
 | Kimi Code CLI | Native Kimi plugin hooks | Session index, metadata, and main-agent wire records under `$KIMI_CODE_HOME` |
@@ -61,6 +61,12 @@ Claude Code installs plugins from marketplaces. Add this repository's marketplac
 /plugin install timeline@ohmyc
 ```
 
+With the OhMyC desktop assistant enabled, the interactive Claude Code hooks
+also report finished turns and tool permission prompts locally. Permission
+decisions stay in Claude Code. Version 2.1.335 or later provides the native
+`Interrupt` hook. To return to an exact session from the assistant, run Claude
+Code in tmux with `set -g focus-events on`.
+
 Official Claude Code plugin docs: <https://code.claude.com/docs/en/discover-plugins>
 
 ### Codex
@@ -93,6 +99,12 @@ Requires OpenCode 2.0.32 or newer. Add to `opencode.json`:
 
 OpenCode 1.18.29 and newer 1.x releases can use the same package with the
 `plugin` configuration key.
+
+On OpenCode v2, the same configuration reports conversations open in the TUI
+and sends live reply and approval events to the OhMyC desktop assistant.
+For jump-back, run the TUI in tmux with `set -g focus-events on`. The server,
+TUI and desktop app use the same `OHMYC_HOME`; assistant events use
+`assistant-events.sock` in that directory.
 
 V2 records checkpoints from session events and keeps collected history in
 OpenCode's plugin storage across compaction and restarts. Child sessions are
@@ -241,6 +253,15 @@ Skills. Skill collection uses explicit slash command metadata and successful
 from completed model and checkpoint steps in the transcript. Usage is assigned
 to the time of each step.
 
+On Antigravity Desktop 2.38 or later, the Timeline plugin also sends live
+main-conversation turn starts and results to the OhMyC assistant through
+`$OHMYC_HOME/assistant-events.sock`. The hook pairs a fresh, explicit
+user prompt with the host's final idle Stop and reports replies, failures, or
+cancellations. If another configured Stop hook can continue execution,
+Timeline skips assistant notices for that conversation. Timeline keeps
+archiving statistics when the assistant is offline. Antigravity's hooks do
+not expose a paired approval request and resolution.
+
 See the [Antigravity plugin docs](https://antigravity.google/docs/plugins) and
 [hook docs](https://antigravity.google/docs/hooks).
 
@@ -249,8 +270,8 @@ See the [Antigravity plugin docs](https://antigravity.google/docs/plugins) and
 | Option | Type | Default | Example | Description |
 | --- | --- | --- | --- | --- |
 | `OHMYC_HOME` | environment variable | `~/.config/ohmyc` | `/tmp/ohmyc` | Directory containing `timeline.db`. |
-| `AGENT_HOME` | environment variable | `~/.claude` | `/tmp/.claude` | Claude transcript root used by `ingest-claude.sh`. |
-| `CODEX_HOME` | environment variable | `~/.codex` | `/tmp/.codex` | Codex session root used by `ingest-codex.sh`. |
+| `AGENT_HOME` | environment variable | `~/.claude` | `/tmp/.claude` | Claude transcript root used by `hooks/claude/ingest.sh`. |
+| `CODEX_HOME` | environment variable | `~/.codex` | `/tmp/.codex` | Codex session root used by `hooks/codex/ingest.sh`. |
 | `GROK_HOME` | environment variable | `~/.grok` | `/tmp/.grok` | Grok session root used for session enrichment. |
 | `KIMI_CODE_HOME` | environment variable | `~/.kimi-code` | `/tmp/kimi-code` | Kimi session root used for session enrichment. |
 

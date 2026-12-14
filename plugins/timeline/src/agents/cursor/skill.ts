@@ -1,11 +1,5 @@
 import { skillFromReadPaths } from '../../shared/collectors/skill'
-
-type Payload = Record<string, unknown>
-
-function object(value: unknown): Payload | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Payload : undefined
-}
+import { object } from '../../shared/payload'
 
 export function cursorReadSkill(
   name: string,

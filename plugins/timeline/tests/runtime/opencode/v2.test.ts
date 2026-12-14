@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import TimelinePlugin from '../../../opencode'
-import { createOpenCodeV2Runtime } from '../../../src/opencode/v2'
+import { createOpenCodeV2Runtime } from '../../../src/agents/opencode/v2'
 
 vi.mock('bun:sqlite', () => ({ Database: vi.fn() }))
 

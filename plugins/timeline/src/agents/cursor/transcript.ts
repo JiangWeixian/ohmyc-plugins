@@ -1,17 +1,9 @@
 import { cursorReadSkill } from './skill'
 import { createHash } from 'node:crypto'
 import { readFile, stat } from 'node:fs/promises'
-import { eventKey } from '../../shared/collectors/identity'
+import { createEvent, withoutIdentity, type SemanticEvent } from '../../shared/collectors/identity'
 import type { CollectorEvent } from '../../shared/collectors/types'
-
-type Payload = Record<string, unknown>
-type SemanticEvent = Omit<CollectorEvent, 'eventId' | 'observedAt'>
-
-function object(value: unknown): Payload | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Payload
-    : null
-}
+import { object, type Payload } from '../../shared/payload'
 
 function contentText(content: unknown): string {
   if (typeof content === 'string') return content
@@ -33,10 +25,6 @@ function attachedSkillNames(content: string): string[] {
   if (!block) return []
   return [...block[1].matchAll(/^Skill Name: ([^\r\n]+)\r?\nPath: [^\r\n]+\/SKILL\.md\r?$/gm)]
     .map(match => match[1].trim()).filter(Boolean)
-}
-
-function event(semantic: SemanticEvent, observedAt: number): CollectorEvent {
-  return { ...semantic, eventId: eventKey(semantic), observedAt }
 }
 
 type TranscriptTurn = {
@@ -142,11 +130,6 @@ function turnId(prompt: string, ordinal: number): string {
   return `transcript:${hash}:${ordinal}`
 }
 
-function withoutIdentity(source: CollectorEvent): SemanticEvent {
-  const { eventId: _eventId, observedAt: _observedAt, ...semantic } = source
-  return semantic
-}
-
 export async function hydrateCursor(
   events: readonly CollectorEvent[],
 ): Promise<readonly CollectorEvent[]> {
@@ -187,17 +170,17 @@ export async function hydrateCursor(
         transcriptPath: exemplar.transcriptPath,
         unresolvedParent: unresolvedContext ? true : undefined,
       }
-      output.push(event({ ...base, prompt: turn.prompt.slice(0, 140) }, observedAt))
-      output.push(event({ ...base, confirmsTurn: true }, observedAt))
+      output.push(createEvent({ ...base, prompt: turn.prompt.slice(0, 140) }, observedAt))
+      output.push(createEvent({ ...base, confirmsTurn: true }, observedAt))
       for (const tool of turn.tools) {
-        if (!hookToolIds.has(tool.id)) output.push(event({ ...base, tool }, observedAt))
+        if (!hookToolIds.has(tool.id)) output.push(createEvent({ ...base, tool }, observedAt))
       }
     }
   }
 
   if (transcript) {
     const skills = [...new Set(transcript.turns.filter(turn => turn.hasAssistantActivity).flatMap(turn => turn.skills))]
-    output.push(event({
+    output.push(createEvent({
       version: 1,
       agent: 'cursor',
       nativeSessionId: exemplar.nativeSessionId,
@@ -215,7 +198,7 @@ export async function hydrateCursor(
     const transcript = request.transcriptPath ? loaded.get(request.transcriptPath) : undefined
     if (request.transcriptPath && !transcript?.complete) continue
     if (request.unresolvedParent && !rootProven) continue
-    output.push(event({
+    output.push(createEvent({
       ...withoutIdentity(request),
       unresolvedParent: false,
       rootSession: request.rootSession ?? (rootProven ? true : undefined),
@@ -226,7 +209,7 @@ export async function hydrateCursor(
 
   for (const request of cursorEvents.filter(item => item.unresolvedParent && !item.needsHydration)) {
     if (!rootProven) continue
-    output.push(event({
+    output.push(createEvent({
       ...withoutIdentity(request),
       unresolvedParent: false,
       rootSession: true,

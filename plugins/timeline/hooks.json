@@ -1,5 +1,11 @@
 {
   "ohmyc-timeline": {
+    "PreInvocation": [
+      {
+        "command": "node --no-warnings ./dist/ingest.mjs --hook antigravity",
+        "timeout": 5
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "*",

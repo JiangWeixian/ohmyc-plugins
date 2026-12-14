@@ -1,0 +1,93 @@
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
+import path from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+import { pendingTool, promptTurn, stopProgress, toolDecision } from '../../../src/agents/claude/transcript'
+
+const at = '2026-12-13T10:10:05.254Z'
+const prompt = { sessionId: 'a', type: 'user', promptId: 'p', timestamp: at, message: { content: 'test' } }
+const system = (subtype, fields) => ({ sessionId: 'a', type: 'system', subtype, timestamp: at, ...fields })
+const command = { command: 'printf test' }
+const tool = id => ({ type: 'tool_use', name: 'Bash', input: command, id })
+const answer = (id, content, is_error, fields) => ({
+  ...prompt, ...fields, message: { content: [{ type: 'tool_result', tool_use_id: id, content, is_error }] },
+})
+
+describe('Claude assistant bridge', () => {
+  it('loads a Claude-only hook file alongside the shared Stop archive', () => {
+    const plugin = JSON.parse(readFileSync(new URL('../../../.claude-plugin/plugin.json', import.meta.url)))
+    expect(plugin.hooks).toBe('./hooks/claude/hooks.json')
+    const extra = JSON.parse(readFileSync(new URL('../../../' + plugin.hooks, import.meta.url))).hooks
+    expect(Object.keys(extra)).toEqual(['SessionStart', 'Stop', 'StopFailure', 'Interrupt', 'PermissionRequest'])
+    const shared = JSON.parse(readFileSync(new URL('../../../hooks/hooks.json', import.meta.url))).hooks
+    expect(shared.Stop[0].hooks[0].command).toContain('shared/ingest-stop.sh')
+    expect(shared.PermissionRequest).toBeUndefined()
+  })
+
+  it('runs the detached observer from the built Claude hook and reports an interrupt', async () => {
+    const root = path.resolve(import.meta.dirname, '../../..')
+    const home = mkdtempSync('/tmp/claude-hook-')
+    const sessionId = '018bcfe5-6800-7000-8000-000000000001'
+    const promptId = '018bcfe5-6800-7000-8000-000000000002'
+    const file = path.join(home, sessionId + '.jsonl')
+    let received = ''
+    const server = createServer(socket => socket.on('data', chunk => { received += chunk }))
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(path.join(home, 'assistant-events.sock'), resolve)
+      })
+      mkdirSync(path.join(home, 'sessions'))
+      writeFileSync(path.join(home, 'sessions', process.pid + '.json'), JSON.stringify({
+        kind: 'interactive', sessionId, pid: process.pid, startedAt: 1,
+      }))
+      writeFileSync(file, JSON.stringify({ ...prompt, sessionId, promptId }) + '\n')
+      const manifest = JSON.parse(readFileSync(path.join(root, 'hooks/claude/hooks.json'), 'utf8'))
+      execFileSync('sh', ['-c', manifest.hooks.Interrupt[0].hooks[0].command], {
+        cwd: home,
+        env: { PATH: process.env.PATH, CLAUDE_PLUGIN_ROOT: root, CLAUDE_CONFIG_DIR: home, OHMYC_HOME: home },
+        input: JSON.stringify({ hook_event_name: 'Interrupt', session_id: sessionId, prompt_id: promptId, transcript_path: file }),
+      })
+      await vi.waitFor(() => expect(received).toMatch(/\n$/), { timeout: 3000 })
+      expect(JSON.parse(received)).toMatchObject({
+        v: 1, type: 'turnFinished', outcome: 'interrupted', key: { agent: 'claude', sessionId },
+        turnOrder: { turnId: promptId, hostStartedAtMs: Date.parse(at) },
+      })
+    } finally {
+      server.close()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
+  it('keeps one native turn order through continuation and only releases the final Stop', () => {
+    const blocked = system('stop_hook_summary', { uuid: 'blocked' })
+    const finished = system('stop_hook_summary', { uuid: 'final' })
+    const duration = system('turn_duration', { parentUuid: 'final' })
+    const feedback = { ...prompt, isMeta: true, timestamp: '2026-12-13T10:10:06.000Z', message: { content: 'Stop hook feedback:\nContinue' } }
+    expect(promptTurn([prompt, feedback], 'a', 'p')).toEqual({ turnId: 'p', hostStartedAtMs: Date.parse(at) })
+    expect(stopProgress([blocked, feedback], 'a', 'p')).toEqual({ kind: 'waiting', summary: 'blocked' })
+    expect(stopProgress([finished, duration], 'a', 'p', 'blocked')).toEqual({ kind: 'superseded' })
+    expect(stopProgress([finished, duration], 'a', 'p')).toEqual({ kind: 'finished', at: Date.parse(at) })
+    expect(stopProgress([{ ...prompt, promptId: 'new' }, duration], 'a', 'p', 'final')).toEqual({ kind: 'superseded' })
+  })
+
+  it('uses only an unambiguous pending native tool ID from the current prompt', () => {
+    const unrelated = { ...prompt, sessionId: 'b', type: 'assistant', message: { content: [tool('other')] } }
+    const assistant = { ...prompt, type: 'assistant', message: { content: [tool('1'), tool('2')] } }
+    expect(pendingTool([prompt, unrelated, assistant], 'a', 'p', 'Bash', command)).toBeUndefined()
+    expect(pendingTool([prompt, unrelated, assistant, answer('1', 'done', false)], 'a', 'p', 'Bash', command)).toBe('2')
+    expect(pendingTool([prompt, assistant], 'a', 'previous', 'Bash', command)).toBeUndefined()
+  })
+
+  it('only resolves from the result that carries the matching native tool ID', () => {
+    const rows = [
+      answer('allowed', 'execution failed', true, { permissionDecision: { decision: 'accept' } }),
+      answer('denied', "The user doesn't want to proceed with this tool use.", true),
+      answer('other', 'done', false, { sessionId: 'b' }),
+    ]
+    expect(toolDecision(rows, 'a', 'allowed')).toBe('approved')
+    expect(toolDecision(rows, 'a', 'denied')).toBe('denied')
+    expect(toolDecision(rows, 'a', 'other')).toBeUndefined()
+  })
+})
