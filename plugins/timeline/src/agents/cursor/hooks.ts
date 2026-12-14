@@ -1,20 +1,8 @@
 import { cursorReadSkill } from './skill'
 import path from 'node:path'
-import { eventKey } from '../../shared/collectors/identity'
+import { createEvent, type SemanticEvent } from '../../shared/collectors/identity'
 import type { CollectorEvent } from '../../shared/collectors/types'
-
-type Payload = Record<string, unknown>
-type SemanticEvent = Omit<CollectorEvent, 'eventId' | 'observedAt'>
-
-function object(value: unknown): Payload | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Payload
-    : null
-}
-
-function text(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim().length > 0 ? value : undefined
-}
+import { object, text, type Payload } from '../../shared/payload'
 
 function strings(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => text(item) !== undefined) : []
@@ -30,18 +18,6 @@ function project(payload: Payload): string | undefined {
   })
   if (containing.length === 1) return containing[0]
   return cwd
-}
-
-function createEvent(
-  semantic: SemanticEvent,
-  observedAt: number,
-  identity: Record<string, unknown>,
-): CollectorEvent {
-  return {
-    ...semantic,
-    eventId: eventKey({ ...semantic, ...identity }),
-    observedAt,
-  }
 }
 
 export function parseCursorHook(input: unknown, observedAt: number): CollectorEvent[] {

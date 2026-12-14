@@ -1,17 +1,15 @@
 import { randomUUID } from 'node:crypto'
 import { constants } from 'node:fs'
 import { lstat, mkdir, open, readdir, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
-import { createConnection } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { assistantSocketPath, encodeAssistantFrame } from '../../../hooks/assistant/wire.mjs'
+import { assistantSocketPath, sendAssistantEvents, type TurnOrder, type TurnOutcome } from '../../shared/assistant/wire'
+import { object } from '../../shared/payload'
 import { withSessionLock } from '../../shared/collectors/lock'
-import { isStepIndex, object, promptDetails } from './hooks'
+import { isStepIndex, promptDetails } from './transcript'
 
-type TurnOrder = { hostStartedAtMs: number, turnId: string }
-type Outcome = 'replied' | 'failed' | 'interrupted'
 type State = TurnOrder & { phase: 'started' | 'finished' }
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/
@@ -20,7 +18,7 @@ const TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024
 const TIMELINE_HOOKS = fileURLToPath(new URL('../hooks.json', import.meta.url))
 const TIMELINE_COMMAND = 'node --no-warnings ./dist/ingest.mjs --hook antigravity'
 
-function stopOutcome(hook: Record<string, unknown>): Outcome | undefined {
+function stopOutcome(hook: Record<string, unknown>): TurnOutcome | undefined {
   if (hook.fullyIdle !== true || !isStepIndex(hook.executionNum)) return
   switch (hook.terminationReason) {
     case 'NO_TOOL_CALL': return hook.error === undefined || hook.error === '' ? 'replied' : undefined
@@ -125,19 +123,6 @@ async function saveState(file: string, state: State): Promise<void> {
   }
 }
 
-function send(socketPath: string, frame: object): Promise<void> {
-  return new Promise(resolve => {
-    const socket = createConnection(socketPath)
-    const timeout = setTimeout(() => socket.destroy(), 150)
-    socket.once('connect', () => socket.end(encodeAssistantFrame(frame)))
-    socket.once('error', () => socket.destroy())
-    socket.once('close', () => {
-      clearTimeout(timeout)
-      resolve()
-    })
-  })
-}
-
 export async function reportAntigravityTurn(input: unknown, home: string, observedAt: number): Promise<void> {
   const hook = object(input)
   if (!hook || typeof hook.conversationId !== 'string' || typeof hook.rootConversationId !== 'string') return
@@ -180,11 +165,11 @@ export async function reportAntigravityTurn(input: unknown, home: string, observ
 
     const type = starting ? 'turnStarted' : 'turnFinished'
     await saveState(file, { ...turnOrder, phase: starting ? 'started' : 'finished' })
-    await send(socket, {
+    await sendAssistantEvents(socket, [{
       type, eventId: `antigravity:${type}:${sessionId}:${hostStartedAtMs}:${turnId}`,
       key: { agent: 'antigravity', sessionId }, turnOrder,
       occurredAtMs: starting ? hostStartedAtMs : observedAt,
       ...(outcome ? { outcome } : {}),
-    })
+    }], 150)
   })
 }

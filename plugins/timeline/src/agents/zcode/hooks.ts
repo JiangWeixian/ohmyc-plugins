@@ -1,16 +1,8 @@
 import { readFile } from 'node:fs/promises'
-import { eventKey } from '../../shared/collectors/identity'
+import { createEvent } from '../../shared/collectors/identity'
 import { skillFromReadPaths } from '../../shared/collectors/skill'
 import type { CollectorEvent } from '../../shared/collectors/types'
-
-function object(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown> : undefined
-}
-
-function text(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() ? value : undefined
-}
+import { object, text } from '../../shared/payload'
 
 async function transcriptPrompt(file: string | undefined): Promise<string | undefined> {
   if (!file) return undefined
@@ -48,8 +40,7 @@ export async function parseZcodeHook(input: unknown, observedAt: number): Promis
     ...(Number.isFinite(nativeTime) ? { sourceAt: nativeTime } : {}),
   }
   const makeEvent = (facts: Partial<CollectorEvent>): CollectorEvent => {
-    const semantic = { ...base, ...facts }
-    return { ...semantic, eventId: eventKey(semantic), observedAt }
+    return createEvent({ ...base, ...facts }, observedAt)
   }
   if (hook === 'SessionStart') {
     return [makeEvent({ model: text(data.model), rootSession: true })]

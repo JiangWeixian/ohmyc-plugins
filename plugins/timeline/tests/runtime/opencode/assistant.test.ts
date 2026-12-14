@@ -4,8 +4,8 @@ import { createServer, type Server, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { createOpenCodeAssistant } from '../../../src/opencode/assistant-server'
-import type { AssistantEvent } from '../../../src/opencode/assistant-wire'
+import { createOpenCodeAssistant } from '../../../src/agents/opencode/assistant'
+import type { AssistantEvent } from '../../../src/agents/opencode/assistant-wire'
 
 type Frame = AssistantEvent & { v: number }
 const dirs: string[] = []

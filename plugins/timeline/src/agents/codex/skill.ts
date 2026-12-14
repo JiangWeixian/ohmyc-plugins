@@ -1,10 +1,6 @@
 import { readFileSync } from 'node:fs'
-
-function object(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : undefined
-}
+import type { ParsedSessionData } from '@ohmyc/timeline/schema'
+import { object } from '../../shared/payload'
 
 export function codexReadSkills(transcriptPath: string): string[] {
   let raw: string
@@ -27,4 +23,9 @@ export function codexReadSkills(transcriptPath: string): string[] {
     }
   }
   return [...skills]
+}
+
+export function addCodexReadSkills(data: ParsedSessionData): void {
+  const skills = codexReadSkills(data.transcriptPath)
+  if (skills.length) data.skills = [...new Set([...(data.skills ?? []), ...skills])]
 }

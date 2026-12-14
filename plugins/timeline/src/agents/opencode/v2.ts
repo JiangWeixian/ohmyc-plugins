@@ -1,5 +1,5 @@
 import type { Plugin } from '@opencode/plugin'
-import type { HydratedSessionNode } from '../../opencode'
+import type { HydratedSessionNode } from './opencode'
 
 type Context = Pick<Plugin.Context, 'location' | 'session' | 'storage'>
 type Message = Awaited<ReturnType<Context['session']['context']>>[number]

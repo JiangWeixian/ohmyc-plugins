@@ -1,3 +1,5 @@
+import { object } from '../../shared/payload'
+
 // Compatibility copy of @ohmyc/timeline claude-usage until the pinned snapshot includes the fix.
 /** Sum per-request Claude usage, retaining only the latest snapshot of each message.
  * Cache read/write are disjoint from input. Iterations replace top-level totals.
@@ -26,11 +28,6 @@ export function collectClaudeUsage(records: Iterable<unknown>) {
     }
   }
   return { tokensInput, tokensOutput, tokensCached }
-}
-
-function object(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown> : undefined
 }
 
 function count(value: unknown): number {

@@ -1,5 +1,5 @@
 // @bun
-// opencode.ts
+// src/agents/opencode/opencode.ts
 import { appendFileSync, mkdirSync } from "fs";
 import os from "os";
 import path3 from "path";
@@ -212,14 +212,14 @@ function migrate(db, options) {
   apply();
 }
 
-// src/opencode/assistant-server.ts
+// src/agents/opencode/assistant.ts
 import { createHash, randomUUID } from "crypto";
 import path2 from "path";
 
-// src/opencode/assistant-wire.ts
+// src/agents/opencode/assistant-wire.ts
 import { createConnection } from "net";
 
-// hooks/assistant/wire.mjs
+// src/shared/assistant/wire.ts
 import { homedir } from "os";
 import path from "path";
 function assistantSocketPath(home = process.env.OHMYC_HOME) {
@@ -230,7 +230,7 @@ function encodeAssistantFrame(event) {
 `;
 }
 
-// src/opencode/assistant-wire.ts
+// src/agents/opencode/assistant-wire.ts
 var opencodeKey = (sessionId) => ({ agent: "opencode", sessionId });
 var maxFrameBytes = 1 << 20;
 function connectAssistantSocket(options = {}) {
@@ -323,7 +323,7 @@ function connectAssistantSocket(options = {}) {
   };
 }
 
-// src/opencode/assistant-server.ts
+// src/agents/opencode/assistant.ts
 var serverID = randomUUID();
 function knownRequests(raw) {
   const known = new Map;
@@ -544,7 +544,7 @@ function createOpenCodeAssistant(ctx, options) {
   };
 }
 
-// src/opencode/v2.ts
+// src/agents/opencode/v2.ts
 var checkpointEvents = new Set([
   "session.inbox.delivered",
   "session.step.ended",
@@ -735,7 +735,7 @@ function createOpenCodeV2Runtime(ctx, deps) {
   };
 }
 
-// opencode.ts
+// src/agents/opencode/opencode.ts
 var LOG_FILE = path3.join(os.tmpdir(), "timeline-plugin.log");
 function responseData(label, response) {
   if (response.error || response.data === undefined) {

@@ -1,6 +1,9 @@
-import { readFileSync } from 'node:fs'
-import { describe, expect, it } from 'vitest'
-import { pendingTool, promptTurn, stopProgress, toolDecision } from '../../../hooks/claude/transcript.mjs'
+import { execFileSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { createServer } from 'node:net'
+import path from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
+import { pendingTool, promptTurn, stopProgress, toolDecision } from '../../../src/agents/claude/transcript'
 
 const at = '2026-12-13T10:10:05.254Z'
 const prompt = { sessionId: 'a', type: 'user', promptId: 'p', timestamp: at, message: { content: 'test' } }
@@ -20,6 +23,41 @@ describe('Claude assistant bridge', () => {
     const shared = JSON.parse(readFileSync(new URL('../../../hooks/hooks.json', import.meta.url))).hooks
     expect(shared.Stop[0].hooks[0].command).toContain('shared/ingest-stop.sh')
     expect(shared.PermissionRequest).toBeUndefined()
+  })
+
+  it('runs the detached observer from the built Claude hook and reports an interrupt', async () => {
+    const root = path.resolve(import.meta.dirname, '../../..')
+    const home = mkdtempSync('/tmp/claude-hook-')
+    const sessionId = '018bcfe5-6800-7000-8000-000000000001'
+    const promptId = '018bcfe5-6800-7000-8000-000000000002'
+    const file = path.join(home, sessionId + '.jsonl')
+    let received = ''
+    const server = createServer(socket => socket.on('data', chunk => { received += chunk }))
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(path.join(home, 'assistant-events.sock'), resolve)
+      })
+      mkdirSync(path.join(home, 'sessions'))
+      writeFileSync(path.join(home, 'sessions', process.pid + '.json'), JSON.stringify({
+        kind: 'interactive', sessionId, pid: process.pid, startedAt: 1,
+      }))
+      writeFileSync(file, JSON.stringify({ ...prompt, sessionId, promptId }) + '\n')
+      const manifest = JSON.parse(readFileSync(path.join(root, 'hooks/claude/hooks.json'), 'utf8'))
+      execFileSync('sh', ['-c', manifest.hooks.Interrupt[0].hooks[0].command], {
+        cwd: home,
+        env: { PATH: process.env.PATH, CLAUDE_PLUGIN_ROOT: root, CLAUDE_CONFIG_DIR: home, OHMYC_HOME: home },
+        input: JSON.stringify({ hook_event_name: 'Interrupt', session_id: sessionId, prompt_id: promptId, transcript_path: file }),
+      })
+      await vi.waitFor(() => expect(received).toMatch(/\n$/), { timeout: 3000 })
+      expect(JSON.parse(received)).toMatchObject({
+        v: 1, type: 'turnFinished', outcome: 'interrupted', key: { agent: 'claude', sessionId },
+        turnOrder: { turnId: promptId, hostStartedAtMs: Date.parse(at) },
+      })
+    } finally {
+      server.close()
+      rmSync(home, { recursive: true, force: true })
+    }
   })
 
   it('keeps one native turn order through continuation and only releases the final Stop', () => {

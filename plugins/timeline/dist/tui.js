@@ -1,24 +1,59 @@
 // @bun
-// src/opencode/tui.ts
+// src/shared/assistant/tmux.ts
 import { execFile } from "child_process";
-import path2 from "path";
+import path from "path";
 import { promisify } from "util";
+var exec = promisify(execFile);
+function tmuxPaneFromEnv(env) {
+  const socketPath = /^(.+),\d+,\d+$/.exec(env.TMUX ?? "")?.[1];
+  const paneId = env.TMUX_PANE;
+  if (!socketPath || !path.isAbsolute(socketPath) || !paneId || !/^%\d+$/.test(paneId))
+    return;
+  return { socketPath, paneId };
+}
+async function locateTmuxPane(pane, pid) {
+  const command = (program, args) => exec(program, args, { timeout: 750 }).then((result) => result.stdout.trim());
+  const tmux = (...args) => command("tmux", ["-S", pane.socketPath, ...args]);
+  try {
+    const [info, tty] = await Promise.all([
+      tmux("display-message", "-p", "-t", pane.paneId, "#{pane_id}\t#{pane_tty}\t#{session_id}"),
+      command("/bin/ps", ["-p", String(pid), "-o", "tty="])
+    ]);
+    const [paneId, paneTty, sessionId] = info.split("\t");
+    if (paneId !== pane.paneId || !sessionId || !paneTty || !tty)
+      return;
+    if (paneTty !== (tty.startsWith("/dev/") ? tty : "/dev/" + tty))
+      return;
+    const clients = (await tmux("list-clients", "-t", sessionId, "-F", "#{client_tty}").catch(() => "")).split(`
+`).filter((value) => value.startsWith("/dev/"));
+    const locator = {
+      kind: "tmuxPane",
+      ...pane,
+      clientPid: pid,
+      boundAtMs: Date.now(),
+      ...clients.length === 1 ? { clientTty: clients[0] } : {}
+    };
+    return { locator, attached: clients.length > 0 };
+  } catch {
+    return;
+  }
+}
 
-// src/opencode/assistant-wire.ts
+// src/agents/opencode/assistant-wire.ts
 import { createConnection } from "net";
 
-// hooks/assistant/wire.mjs
+// src/shared/assistant/wire.ts
 import { homedir } from "os";
-import path from "path";
+import path2 from "path";
 function assistantSocketPath(home = process.env.OHMYC_HOME) {
-  return path.join(home || path.join(homedir(), ".config", "ohmyc"), "assistant-events.sock");
+  return path2.join(home || path2.join(homedir(), ".config", "ohmyc"), "assistant-events.sock");
 }
 function encodeAssistantFrame(event) {
   return JSON.stringify({ ...event, v: 1 }) + `
 `;
 }
 
-// src/opencode/assistant-wire.ts
+// src/agents/opencode/assistant-wire.ts
 var opencodeKey = (sessionId) => ({ agent: "opencode", sessionId });
 var maxFrameBytes = 1 << 20;
 function connectAssistantSocket(options = {}) {
@@ -111,44 +146,17 @@ function connectAssistantSocket(options = {}) {
   };
 }
 
-// src/opencode/tui.ts
-var exec = promisify(execFile);
-async function locateTmuxPane(env, pid) {
-  const socketPath = /^(.+),\d+,\d+$/.exec(env.TMUX ?? "")?.[1];
-  const pane = env.TMUX_PANE;
-  if (!socketPath || !path2.isAbsolute(socketPath) || !pane || !/^%\d+$/.test(pane))
-    return { kind: "none" };
-  const command = (program, args) => exec(program, args, { timeout: 750 }).then((result) => result.stdout.trim());
-  const tmux = (...args) => command("tmux", ["-S", socketPath, ...args]);
-  try {
-    const [paneInfo, ttyName] = await Promise.all([
-      tmux("display-message", "-p", "-t", pane, "#{pane_id}\t#{pane_tty}\t#{session_id}"),
-      command("ps", ["-o", "tty=", "-p", String(pid)])
-    ]);
-    const [paneId, paneTty, sessionId] = paneInfo.split("\t");
-    const tty = ttyName.startsWith("/dev/") ? ttyName : `/dev/${ttyName}`;
-    if (paneId !== pane || !paneTty || paneTty !== tty || !sessionId)
-      return { kind: "none" };
-    const clients = (await tmux("list-clients", "-t", sessionId, "-F", "#{client_tty}").catch(() => "")).split(`
-`).filter((value) => value.startsWith("/dev/"));
-    if (clients.length === 0)
-      return { kind: "none" };
-    return {
-      kind: "tmuxPane",
-      socketPath,
-      paneId,
-      clientPid: pid,
-      ...clients.length === 1 ? { clientTty: clients[0] } : {},
-      boundAtMs: Date.now()
-    };
-  } catch {
-    return { kind: "none" };
-  }
+// src/agents/opencode/tui.ts
+async function clientLocator() {
+  if (!process.env.TMUX || !process.env.TMUX_PANE)
+    return { kind: "attached" };
+  const pane = tmuxPaneFromEnv(process.env);
+  const binding = pane && await locateTmuxPane(pane, process.pid);
+  return binding?.attached ? binding.locator : { kind: "none" };
 }
 var tui_default = {
   id: "ohmyc.timeline.tui",
   setup(ctx) {
-    const inTmux = Boolean(process.env.TMUX && process.env.TMUX_PANE);
     let bound;
     let checked;
     let checkedAt = 0;
@@ -192,7 +200,7 @@ var tui_default = {
           return;
         checked = sessionId;
         checkedAt = now;
-        const locator = inTmux ? await locateTmuxPane(process.env, process.pid) : { kind: "attached" };
+        const locator = await clientLocator();
         if (disposed || current() !== sessionId)
           return;
         if (locator.kind === "none") {
@@ -229,6 +237,5 @@ var tui_default = {
   }
 };
 export {
-  locateTmuxPane,
   tui_default as default
 };

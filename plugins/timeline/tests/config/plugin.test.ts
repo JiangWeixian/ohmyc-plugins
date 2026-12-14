@@ -464,15 +464,30 @@ it('packages the OpenCode v2 server and TUI as separate entrypoints', () => {
   }
 })
 
-it('includes the shared assistant wire module with the installed Node hooks', () => {
-  const root = path.resolve(import.meta.dirname, '../..')
-  const pkg = JSON.parse(readFileSync(path.join(root, 'package.json'), 'utf8'))
-  expect(pkg.files).toContain('hooks')
-  for (const host of ['claude', 'codex']) {
-    const hook = readFileSync(path.join(root, 'hooks', host, 'assistant.mjs'), 'utf8')
-    expect(hook).toContain("'../assistant/wire.mjs'")
+it('runs the installed Claude and Codex assistant hooks without the source tree', () => {
+  const plugin = path.resolve(import.meta.dirname, '../..')
+  const root = mkdtempSync(path.join(os.tmpdir(), 'timeline hooks '))
+  try {
+    for (const folder of ['dist', 'hooks']) {
+      cpSync(path.join(plugin, folder), path.join(root, folder), { recursive: true })
+    }
+    for (const agent of ['claude', 'codex']) {
+      const file = agent === 'claude' ? 'hooks/claude/hooks.json' : 'hooks/hooks.json'
+      const config = JSON.parse(readFileSync(path.join(root, file), 'utf8'))
+      const command = config.hooks.SessionStart[0].hooks[0].command
+      const entry = `dist/${agent}/assistant.mjs`
+      expect(command).toContain(entry)
+      expect(existsSync(path.join(root, entry))).toBe(true)
+      const env = { PATH: process.env.PATH, HOME: root, OHMYC_HOME: root,
+        [agent === 'claude' ? 'CLAUDE_PLUGIN_ROOT' : 'PLUGIN_ROOT']: root }
+      const output = execFileSync('sh', ['-c', command], {
+        cwd: root, env, input: '{}', encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      expect(output).toBe('')
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
-  expect(existsSync(path.join(root, 'hooks', 'assistant', 'wire.mjs'))).toBe(true)
 })
 
 describe('Antigravity plugin installation', () => {

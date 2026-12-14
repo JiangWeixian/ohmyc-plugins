@@ -1,4 +1,4 @@
-import { eventKey, sessionKey } from './identity'
+import { createEvent, sessionKey, withoutIdentity } from './identity'
 import { CorruptCollectorStateError, createJournal } from './journal'
 import { withSessionLock } from './lock'
 import { reduceEvents, toSnapshot } from './reduce'
@@ -52,8 +52,7 @@ async function hydrateWithinBudget(
 }
 
 function forwardedEvent(event: CollectorEvent): CollectorEvent {
-  const { eventId: _eventId, observedAt, ...semantic } = event
-  return { ...semantic, observedAt, eventId: eventKey(semantic) }
+  return createEvent(withoutIdentity(event), event.observedAt)
 }
 
 function resolves(original: CollectorEvent, candidate: CollectorEvent): boolean {

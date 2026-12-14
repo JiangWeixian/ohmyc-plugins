@@ -1,7 +1,8 @@
 import type { Plugin } from '@opencode/plugin'
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { connectAssistantSocket, opencodeKey, type AssistantEvent, type PendingApproval, type TurnOrder } from './assistant-wire'
+import type { TurnOrder } from '../../shared/assistant/wire'
+import { connectAssistantSocket, opencodeKey, type AssistantEvent, type PendingApproval } from './assistant-wire'
 
 type Context = Pick<Plugin.Context, 'location' | 'session' | 'event' | 'permission' | 'storage'>
 type Event = Plugin.Context['event'] extends { subscribe: (...args: never[]) => AsyncIterable<infer T> } ? T : never

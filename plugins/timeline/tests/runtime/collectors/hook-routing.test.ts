@@ -30,8 +30,9 @@ describe('shared hook routing', () => {
     copyFileSync(path.join(PLUGIN_ROOT, 'hooks/shared/ingest-stop.sh'), path.join(root, 'hooks/shared/ingest-stop.sh'))
     copyFileSync(path.join(PLUGIN_ROOT, 'dist/ingest.mjs'), path.join(root, 'dist/ingest.mjs'))
 
-    for (const name of ['ingest-codex.sh', 'ingest-claude.sh']) {
+    for (const name of ['codex/ingest.sh', 'claude/ingest.sh']) {
       const target = path.join(root, 'hooks', name)
+      mkdirSync(path.dirname(target), { recursive: true })
       writeFileSync(target, '#!/bin/sh\nprintf "%s\\n" "$0" > "$ROUTE_LOG"\nprintf "%s\\n" "$@" >> "$ROUTE_LOG"\ncat >> "$ROUTE_LOG"\n')
       chmodSync(target, 0o755)
     }
@@ -44,8 +45,8 @@ describe('shared hook routing', () => {
   const routes = [
     { env: { ZCODE_SESSION_ID: 'z1', CLAUDE_PLUGIN_ROOT: 'self' }, payload: { sessionId: 'z1', session_id: 'z1', hookEventName: 'Stop', hook_event_name: 'Stop' }, expected: 'event' },
     { env: { CLAUDE_PLUGIN_ROOT: 'self' }, payload: { client_type: 'kimi_code_cli', session_id: 'k1', hook_event_name: 'Stop' }, expected: 'event' },
-    { env: { PLUGIN_ROOT: 'self' }, payload: { session_id: 'x' }, expected: 'ingest-codex.sh' },
-    { env: { CLAUDE_PLUGIN_ROOT: 'self', CLAUDE_SESSION_ID: 'claude-1' }, payload: {}, expected: 'ingest-claude.sh' },
+    { env: { PLUGIN_ROOT: 'self' }, payload: { session_id: 'x' }, expected: 'codex/ingest.sh' },
+    { env: { CLAUDE_PLUGIN_ROOT: 'self', CLAUDE_SESSION_ID: 'claude-1' }, payload: {}, expected: 'claude/ingest.sh' },
     { env: { GROK_SESSION_ID: 'g1', CLAUDE_PLUGIN_ROOT: 'self' }, payload: { sessionId: 'g1', hookEventName: 'stop' }, expected: 'event' },
     { env: { CURSOR_VERSION: 'fixture', CLAUDE_PLUGIN_ROOT: 'self' }, payload: { conversation_id: 'c1', generation_id: 't1', hook_event_name: 'stop' }, expected: 'event' },
   ]
@@ -70,9 +71,23 @@ describe('shared hook routing', () => {
       expect(stdout).toBe('')
       expect(collected).toContain(route.expected)
       expect(collected).toContain(payload)
-      if (route.expected === 'ingest-claude.sh') expect(collected).toContain('claude-1')
+      if (route.expected === 'claude/ingest.sh') expect(collected).toContain('claude-1')
     })
   }
+
+  it('keeps the original Claude and Codex script paths usable', () => {
+    const root = fixture()
+    const log = path.join(root, 'route.log')
+    for (const agent of ['claude', 'codex']) {
+      const wrapper = `hooks/ingest-${agent}.sh`
+      copyFileSync(path.join(PLUGIN_ROOT, wrapper), path.join(root, wrapper))
+      execFileSync('/bin/sh', [path.join(root, wrapper), 'session'], {
+        env: { PATH: process.env.PATH, ROUTE_LOG: log },
+        input: 'payload',
+      })
+      expect(readFileSync(log, 'utf8')).toContain(`/${agent}/ingest.sh\nsession\npayload`)
+    }
+  })
 
   it('agent wrappers forward stdin and arguments to the shared entrypoint', () => {
     const root = fixture()

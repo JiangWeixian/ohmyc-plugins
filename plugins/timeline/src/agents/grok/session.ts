@@ -1,11 +1,10 @@
 import { readdir, readFile, stat } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { grokAttachedSkills } from './skill'
-import { eventKey } from '../../shared/collectors/identity'
+import { createEvent, withoutIdentity } from '../../shared/collectors/identity'
 import type { CollectorEvent, Usage } from '../../shared/collectors/types'
-
-type Payload = Record<string, unknown>
-type SemanticEvent = Omit<CollectorEvent, 'eventId' | 'observedAt'>
+import { object, text, type Payload } from '../../shared/payload'
 
 type StableFile = {
   path: string
@@ -27,16 +26,6 @@ type Summary = {
   parentId?: string
 }
 
-function object(value: unknown): Payload | null {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Payload
-    : null
-}
-
-function text(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim().length > 0 ? value : undefined
-}
-
 function nonnegativeInteger(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value)
     && Number.isInteger(value) && value >= 0
@@ -46,15 +35,6 @@ function timestamp(value: unknown): number | undefined {
   if (typeof value !== 'string') return undefined
   const parsed = Date.parse(value)
   return Number.isFinite(parsed) ? parsed : undefined
-}
-
-function event(semantic: SemanticEvent, observedAt: number): CollectorEvent {
-  return { ...semantic, eventId: eventKey(semantic), observedAt }
-}
-
-function withoutIdentity(source: CollectorEvent): SemanticEvent {
-  const { eventId: _eventId, observedAt: _observedAt, ...semantic } = source
-  return semantic
 }
 
 export function parseGrokUsage(input: unknown, nativeSessionId: string): Usage | null {
@@ -93,7 +73,7 @@ async function stableRead(filePath: string): Promise<StableFile | null> {
 }
 
 function parseSummary(file: StableFile, expectedId: string): Summary | null {
-  let payload: Payload | null
+  let payload: Payload | undefined
   try {
     payload = object(JSON.parse(file.raw))
   } catch {
@@ -233,7 +213,7 @@ async function findParent(
         parentDirectory, 'subagents', child.id, 'meta.json',
       ))
       if (!metaFile) continue
-      let meta: Payload | null
+      let meta: Payload | undefined
       try {
         meta = object(JSON.parse(metaFile.raw))
       } catch {
@@ -257,7 +237,7 @@ function metadataEvent(
   usage: Awaited<ReturnType<typeof readUsage>>,
   exemplar: CollectorEvent,
 ): CollectorEvent {
-  return event({
+  return createEvent({
     version: 1,
     agent: 'grok',
     nativeSessionId: summary.id,
@@ -282,7 +262,7 @@ function uniqueRequests(events: readonly CollectorEvent[]): CollectorEvent[] {
 
 export async function hydrateGrok(
   events: readonly CollectorEvent[],
-  grokHome: string,
+  grokHome = process.env.GROK_HOME ?? path.join(os.homedir(), '.grok'),
 ): Promise<readonly CollectorEvent[]> {
   const grokEvents = events.filter(item => item.agent === 'grok')
   if (grokEvents.length === 0) return []
@@ -298,7 +278,7 @@ export async function hydrateGrok(
   if (requests.some(item => item.unresolvedParent)) {
     const parent = await findParent(summary, grokHome)
     if (!parent) return []
-    return requests.map(request => event({
+    return requests.map(request => createEvent({
       ...withoutIdentity(request),
       nativeSessionId: parent.id,
       sourceSessionId: request.nativeSessionId,
@@ -319,7 +299,7 @@ export async function hydrateGrok(
   if (grokEvents.some(item => item.prompt?.trimStart().startsWith('/'))) {
     const history = await stableRead(path.join(summary.directory, 'chat_history.jsonl'))
     const skills = grokAttachedSkills(history?.raw ?? '')
-    if (skills.length) output.push(event({
+    if (skills.length) output.push(createEvent({
       version: 1, agent: 'grok', nativeSessionId: summary.id, skills,
     }, exemplar.observedAt))
   }
@@ -327,7 +307,7 @@ export async function hydrateGrok(
   for (const request of requests) {
     if (request.turnId && request.sourceAt !== undefined
       && usage.sourceAt !== undefined && usage.sourceAt < request.sourceAt) continue
-    output.push(event({
+    output.push(createEvent({
       ...withoutIdentity(request),
       project: summary.project,
       model: summary.model,

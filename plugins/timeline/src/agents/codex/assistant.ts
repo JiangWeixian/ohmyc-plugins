@@ -4,37 +4,38 @@
 // frames to OhMyC's event socket. It must never affect the turn, so it
 // prints nothing and always exits 0, whether or not OhMyC is listening.
 import { readdirSync } from 'node:fs'
-import { createConnection } from 'node:net'
 import { homedir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { assistantSocketPath, encodeAssistantFrame } from '../assistant/wire.mjs'
+import { assistantSocketPath, sendAssistantEvents, type TurnOrder } from '../../shared/assistant/wire'
+import { object } from '../../shared/payload'
 
 // SessionEnd hooks are killed after one second.
 const DEADLINE_MS = 800
 const TITLE_MAX = 120
 
-const text = value => (typeof value === 'string' ? value.trim() : '')
+const text = (value: unknown) => (typeof value === 'string' ? value.trim() : '')
 
 /**
  * Codex turn ids are UUIDv7, whose first 48 bits are the creation time in
  * milliseconds. Reading the start time from the id lets the start and finish
  * hooks agree on a turn's order without sharing state.
  */
-export function turnOrder(turnId) {
+export function turnOrder(turnId: unknown): TurnOrder | undefined {
   const id = text(turnId).toLowerCase()
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) return undefined
   return { hostStartedAtMs: Number.parseInt(id.slice(0, 8) + id.slice(9, 13), 16), turnId: id }
 }
 
-const FINISHED = { Stop: 'replied', Interrupt: 'interrupted' }
+const FINISHED = new Map([['Stop', 'replied'], ['Interrupt', 'interrupted']])
 
 /** The frames one hook payload produces. Empty when there is nothing to report. */
-export function frames(payload, now, title = '') {
+export function frames(input: unknown, now: number, title = '') {
+  const payload = object(input)
   const sessionId = text(payload?.session_id)
   const hook = text(payload?.hook_event_name)
   // Subagent hooks carry the parent's session id; their turns are not the user's.
-  if (!sessionId || !hook || payload.agent_id) return []
+  if (!payload || !sessionId || !hook || payload.agent_id) return []
   const cwd = text(payload.cwd)
   const base = {
     key: { agent: 'codex', sessionId },
@@ -42,7 +43,7 @@ export function frames(payload, now, title = '') {
     ...(cwd ? { cwd } : {}),
     occurredAtMs: now,
   }
-  const report = open => ({
+  const report = (open: boolean) => ({
     v: 1, type: 'sessionReported', eventId: `codex:${hook}:${sessionId}:${now}`, open, ...base,
   })
   if (hook === 'SessionStart') return [report(true)]
@@ -51,7 +52,7 @@ export function frames(payload, now, title = '') {
   // keeps the session listed. The first model request is what proves the
   // turn is running; later requests in the same turn repeat the same event.
   if (hook === 'UserPromptSubmit') return [report(true)]
-  const outcome = FINISHED[hook]
+  const outcome = FINISHED.get(hook)
   if (hook !== 'PreModelRequest' && !outcome) return []
   const order = turnOrder(payload.turn_id)
   if (!order) return [report(true)]
@@ -65,14 +66,14 @@ export function frames(payload, now, title = '') {
   }]
 }
 
-const firstLine = value => text(value).split('\n')[0].slice(0, TITLE_MAX)
+const firstLine = (value: unknown) => text(value).split('\n')[0].slice(0, TITLE_MAX)
 
 /** The thread's name as Codex shows it, read from Codex's own state database. */
-async function threadTitle(sessionId, codexHome) {
+async function threadTitle(sessionId: string, codexHome: string) {
   try {
     const versions = readdirSync(codexHome)
       .map(name => /^state_(\d+)\.sqlite$/.exec(name))
-      .filter(Boolean)
+      .filter(match => match !== null)
       .sort((a, b) => Number(a[1]) - Number(b[1]))
     const latest = versions.at(-1)
     if (!latest) return ''
@@ -89,27 +90,18 @@ async function threadTitle(sessionId, codexHome) {
   }
 }
 
-function send(socketPath, lines) {
-  return new Promise((resolve) => {
-    const socket = createConnection(socketPath)
-    socket.on('error', resolve)
-    socket.on('close', resolve)
-    socket.on('connect', () => socket.end(lines.join('')))
-  })
-}
-
 async function main() {
   // Whatever happens, never outlive the hook's time budget.
   setTimeout(() => process.exit(0), DEADLINE_MS).unref()
   let input = ''
   for await (const chunk of process.stdin) input += chunk
-  const payload = JSON.parse(input)
+  const payload = object(JSON.parse(input))
   const home = process.env.HOME || homedir()
   const title = await threadTitle(text(payload?.session_id), process.env.CODEX_HOME || path.join(home, '.codex'))
     || firstLine(payload?.prompt)
   const out = frames(payload, Date.now(), title)
   if (!out.length) return
-  await send(assistantSocketPath(), out.map(encodeAssistantFrame))
+  await sendAssistantEvents(assistantSocketPath(), out, DEADLINE_MS)
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

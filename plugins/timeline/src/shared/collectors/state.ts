@@ -1,4 +1,5 @@
 import type { CollectorEvent, CollectorState, Host } from './types'
+import { object } from '../payload'
 
 const HOSTS: readonly string[] = ['cursor', 'grok', 'kimi', 'zcode', 'antigravity']
 export const HEX_HASH = /^[a-f0-9]{64}$/
@@ -7,11 +8,6 @@ export function hostOf(key: string): Host | undefined {
   const separator = key.indexOf(':')
   const host = key.slice(0, separator)
   return separator > 0 && separator < key.length - 1 && HOSTS.includes(host) ? host as Host : undefined
-}
-
-function object(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown> : undefined
 }
 
 function usageEvent(value: unknown): boolean {

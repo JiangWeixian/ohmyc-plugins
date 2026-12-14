@@ -10,10 +10,9 @@ import {
   it,
 } from 'vitest'
 
-// @ts-expect-error plain ESM hook script without type declarations
-import { frames, turnOrder } from '../../../hooks/codex/assistant.mjs'
+import { frames, turnOrder } from '../../../src/agents/codex/assistant'
 
-const script = path.resolve(import.meta.dirname, '../../../hooks/codex/assistant.mjs')
+const script = path.resolve(import.meta.dirname, '../../../dist/codex/assistant.mjs')
 const TURN = '018bcfe5-6800-7000-8000-000000000002'
 const SESSION = '018bcfe5-6800-7000-8000-000000000001'
 const base = { session_id: SESSION, cwd: '/work/ohmyc', transcript_path: null, model: 'gpt' }
@@ -36,8 +35,8 @@ describe('Codex assistant hook frames', () => {
     const finished = frames({ ...base, hook_event_name: 'Stop', turn_id: TURN }, 900)
     expect(started.map((f: { type: string }) => f.type)).toEqual(['sessionReported', 'turnStarted'])
     expect(finished.map((f: { type: string }) => f.type)).toEqual(['sessionReported', 'turnFinished'])
-    expect(finished[1].turnOrder).toEqual(started[1].turnOrder)
-    expect(finished[1].outcome).toBe('replied')
+    expect(started[1]).toMatchObject({ turnOrder: turnOrder(TURN) })
+    expect(finished[1]).toMatchObject({ turnOrder: turnOrder(TURN), outcome: 'replied' })
     expect(started[1]).toMatchObject({
       v: 1, key: { agent: 'codex', sessionId: SESSION }, title: 'Title', cwd: '/work/ohmyc', occurredAtMs: 100,
     })

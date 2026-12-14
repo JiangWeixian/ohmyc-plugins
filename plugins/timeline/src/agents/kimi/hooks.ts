@@ -1,16 +1,8 @@
 import path from 'node:path'
-import { eventKey } from '../../shared/collectors/identity'
+import { createEvent } from '../../shared/collectors/identity'
 import { skillFromReadPaths } from '../../shared/collectors/skill'
 import type { CollectorEvent } from '../../shared/collectors/types'
-
-export function object(value: unknown): Record<string, unknown> | undefined {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-    ? value as Record<string, unknown> : undefined
-}
-
-export function text(value: unknown): string | undefined {
-  return typeof value === 'string' && value.trim() ? value : undefined
-}
+import { object, text } from '../../shared/payload'
 
 export function turnId(value: unknown): string | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
@@ -24,7 +16,7 @@ export function kimiEvent(
   identity: Record<string, unknown> = {},
 ): CollectorEvent {
   const semantic = { version: 1 as const, agent: 'kimi' as const, nativeSessionId: id, ...facts }
-  return { ...semantic, eventId: eventKey({ ...semantic, ...identity }), observedAt }
+  return createEvent(semantic, observedAt, identity)
 }
 
 export function kimiSkill(name: string, input: unknown, succeeded: boolean, cwd?: string): string | undefined {

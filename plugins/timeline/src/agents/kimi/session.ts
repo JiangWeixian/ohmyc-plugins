@@ -1,7 +1,9 @@
 import { readFile, realpath, stat } from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import type { CollectorEvent } from '../../shared/collectors/types'
-import { kimiEvent, kimiSkill, object, text, turnId } from './hooks'
+import { object, text } from '../../shared/payload'
+import { kimiEvent, kimiSkill, turnId } from './hooks'
 
 function time(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value
@@ -108,7 +110,10 @@ function inside(root: string, candidate: string): boolean {
   return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
 }
 
-export async function hydrateKimi(events: readonly CollectorEvent[], home: string): Promise<CollectorEvent[]> {
+export async function hydrateKimi(
+  events: readonly CollectorEvent[],
+  home = process.env.KIMI_CODE_HOME ?? path.join(os.homedir(), '.kimi-code'),
+): Promise<CollectorEvent[]> {
   const id = events[0]?.nativeSessionId
   if (!id || !events.some(event => event.needsHydration)) return []
   const index = await stableRead(path.join(home, 'session_index.jsonl'))

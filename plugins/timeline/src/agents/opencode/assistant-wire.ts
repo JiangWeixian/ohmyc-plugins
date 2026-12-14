@@ -1,8 +1,8 @@
 import { createConnection, type Socket } from 'node:net'
-import { assistantSocketPath, encodeAssistantFrame } from '../../hooks/assistant/wire.mjs'
+import { assistantSocketPath, encodeAssistantFrame, type TurnOrder, type TurnOutcome } from '../../shared/assistant/wire'
+import type { TmuxLocator } from '../../shared/assistant/tmux'
 
 export type SessionKey = { agent: 'opencode'; sessionId: string }
-export type TurnOrder = { hostStartedAtMs: number; turnId: string }
 export type PendingApproval = {
   key: SessionKey
   requestId: string
@@ -14,18 +14,11 @@ export type PendingApproval = {
 type SessionEvent = { eventId: string; key: SessionKey; occurredAtMs: number }
 type TurnEvent = SessionEvent & { turnOrder: TurnOrder; title?: string; cwd: string; project: string }
 
-export type Locator = { kind: 'none' | 'attached' } | {
-  kind: 'tmuxPane'
-  socketPath: string
-  paneId: string
-  clientPid: number
-  clientTty?: string
-  boundAtMs: number
-}
+export type Locator = { kind: 'none' | 'attached' } | TmuxLocator
 
 export type AssistantEvent =
   | ({ type: 'turnStarted' } & TurnEvent)
-  | ({ type: 'turnFinished'; outcome: 'replied' | 'failed' | 'interrupted' } & TurnEvent)
+  | ({ type: 'turnFinished'; outcome: TurnOutcome } & TurnEvent)
   | ({ type: 'approvalRequested'; eventId: string; sourceId: string } & PendingApproval)
   | ({ type: 'approvalResolved'; sourceId: string; requestId: string; outcome: 'approved' | 'denied' | 'cancelled' } & SessionEvent)
   | { type: 'syncPendingApprovals'; agent: 'opencode'; sourceId: string; snapshotStartedAtMs: number; activeRequests: PendingApproval[] }

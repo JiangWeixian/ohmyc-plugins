@@ -11,8 +11,8 @@ Collects local session data from **Claude Code**, **Codex**, **Cursor CLI**, **G
 
 | Agent | Integration | Data Source |
 |-------|-------------|-------------|
-| Claude Code | Stop hook via `hooks/hooks.json` and `hooks/ingest-claude.sh` | Claude JSONL transcripts in `~/.claude/projects/` |
-| Codex | Codex plugin manifest, default `hooks/hooks.json`, and `hooks/ingest-codex.sh` | Codex JSONL sessions in `~/.codex/sessions/` and `~/.codex/archived_sessions/` |
+| Claude Code | Stop hook via `hooks/hooks.json` and `hooks/claude/ingest.sh` | Claude JSONL transcripts in `~/.claude/projects/` |
+| Codex | Codex plugin manifest, default `hooks/hooks.json`, and `hooks/codex/ingest.sh` | Codex JSONL sessions in `~/.codex/sessions/` and `~/.codex/archived_sessions/` |
 | Cursor CLI | Native Cursor plugin hooks | Hook events plus the transcript path supplied by Cursor when available |
 | Grok Build | Native Grok plugin hooks | Hook events and the matching session files under `$GROK_HOME/sessions/` |
 | Kimi Code CLI | Native Kimi plugin hooks | Session index, metadata, and main-agent wire records under `$KIMI_CODE_HOME` |
@@ -270,8 +270,8 @@ See the [Antigravity plugin docs](https://antigravity.google/docs/plugins) and
 | Option | Type | Default | Example | Description |
 | --- | --- | --- | --- | --- |
 | `OHMYC_HOME` | environment variable | `~/.config/ohmyc` | `/tmp/ohmyc` | Directory containing `timeline.db`. |
-| `AGENT_HOME` | environment variable | `~/.claude` | `/tmp/.claude` | Claude transcript root used by `ingest-claude.sh`. |
-| `CODEX_HOME` | environment variable | `~/.codex` | `/tmp/.codex` | Codex session root used by `ingest-codex.sh`. |
+| `AGENT_HOME` | environment variable | `~/.claude` | `/tmp/.claude` | Claude transcript root used by `hooks/claude/ingest.sh`. |
+| `CODEX_HOME` | environment variable | `~/.codex` | `/tmp/.codex` | Codex session root used by `hooks/codex/ingest.sh`. |
 | `GROK_HOME` | environment variable | `~/.grok` | `/tmp/.grok` | Grok session root used for session enrichment. |
 | `KIMI_CODE_HOME` | environment variable | `~/.kimi-code` | `/tmp/kimi-code` | Kimi session root used for session enrichment. |
 
