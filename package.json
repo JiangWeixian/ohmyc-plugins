@@ -21,5 +21,8 @@
   },
   "devDependencies": {
     "@changesets/cli": "^2.27.12"
+  },
+  "patchedDependencies": {
+    "@ohmyc/timeline@../../vendor/ohmyc-timeline-usage-v5-8b84a5e640bd.tgz": "patches/ohmyc-timeline-stream.patch"
   }
 }

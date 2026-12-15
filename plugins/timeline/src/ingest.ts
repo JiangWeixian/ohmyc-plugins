@@ -12,7 +12,7 @@ import path from 'node:path'
 
 import type { ParsedSessionData } from '@ohmyc/timeline/schema'
 import { applyClaudeTitles } from './agents/claude/archive'
-import { addCodexReadSkills } from './agents/codex/skill'
+import { collectCodexReadSkills, needsCodexJq } from './agents/codex/skill'
 import { applyCodexNames } from './agents/codex/threads'
 import { parseCursorHook } from './agents/cursor/hooks'
 import { cursorTitles } from './agents/cursor/titles'
@@ -113,9 +113,25 @@ async function archiveLargeStop(input: unknown) {
   return runDiskMode(id, file, PLUGIN_ROOT ? 'codex' : 'claude', true)
 }
 
+function readSession(sessionId: string, transcriptPath: string, agentName: string,
+  options: { raw?: ParsedSessionData; preserveJq?: boolean } = {}) {
+  const skills = new Set<string>()
+  let requiresJq = false
+  const parsed = parseTranscript(sessionId, transcriptPath, {
+    agentName,
+    onCodexRecord(row) {
+      if (options.preserveJq) requiresJq ||= needsCodexJq(row)
+      collectCodexReadSkills(row, skills)
+    },
+  })
+  const target = options.raw ?? parsed
+  if (skills.size) target.skills = [...new Set([...(target.skills ?? []), ...skills])]
+  return { parsed, requiresJq }
+}
+
 async function runDiskMode(sessionId: string, transcriptPath: string, agentName: string, preserveJq = false) {
-  const parsed = parseTranscript(sessionId, transcriptPath, { agentName })
-  if (agentName === 'codex' && !addCodexReadSkills(parsed, preserveJq)) return false
+  const { parsed, requiresJq } = readSession(sessionId, transcriptPath, agentName, { preserveJq })
+  if (requiresJq) return false
   if (preserveJq && parsed.summarySource === 'first_message' && parsed.summary.length === 140
     && /[\uD800-\uDBFF]/.test(parsed.summary)) return false
   if (preserveJq && agentName === 'claude') {
@@ -135,12 +151,11 @@ function applyTranscriptUsage(data: ParsedSessionData): void {
   const agentName = data.agentName ?? ''
   if (!transcriptUsageAgents.has(agentName)) return
   try {
-    const parsed = parseTranscript(data.sessionId, data.transcriptPath, { agentName })
+    const { parsed } = readSession(data.sessionId, data.transcriptPath, agentName, { raw: data })
     data.tokensInput = parsed.tokensInput
     data.tokensOutput = parsed.tokensOutput
     data.tokensCached = parsed.tokensCached
     data.usageDetails = parsed.usageDetails
-    if (agentName === 'codex') addCodexReadSkills(data)
   } catch {
     data.usageDetails = { events: [], status: 'unavailable' }
   }

@@ -109,7 +109,7 @@ function createWriter(db) {
 }
 
 // ../../node_modules/.bun/@ohmyc+timeline@..+..+vendor+ohmyc-timeline-usage-v5-8b84a5e640bd.tgz/node_modules/@ohmyc/timeline/dist/chunk-FYCCZAWM.js
-import { readFileSync, statSync } from "fs";
+import { closeSync, openSync, readSync, statSync } from "fs";
 import os from "os";
 import path from "path";
 function collectClaudeUsage(records) {
@@ -147,16 +147,38 @@ function count(value) {
 }
 var record = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
 var count2 = (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
-function parseUsageEvents(content, source) {
-  if (!["codex", "claude", "claude-cli"].includes(source)) {
-    return { events: [], status: "unavailable" };
+function* transcriptLines(file) {
+  const fd = openSync(file, "r");
+  try {
+    let buffer = Buffer.allocUnsafe(256 * 1024);
+    let pending = 0;
+    while (true) {
+      const count3 = readSync(fd, buffer, pending, buffer.length - pending, null);
+      const chunk = buffer.subarray(0, pending + count3);
+      if (!count3) {
+        if (pending) yield chunk.toString("utf8");
+        return;
+      }
+      let start = 0;
+      for (let end; (end = chunk.indexOf(10, start)) !== -1; start = end + 1) {
+        yield chunk.toString("utf8", start, end);
+      }
+      pending = chunk.length - start;
+      if (pending === buffer.length) buffer = Buffer.allocUnsafe(pending * 2);
+      chunk.copy(buffer, 0, start);
+    }
+  } finally {
+    closeSync(fd);
   }
+}
+function readRows(lines, source, transcriptPath, visit) {
+  const supported = ["codex", "claude", "claude-cli"].includes(source);
   let partial = false;
   let model = null;
   let offset = 0;
   let previous = { input: 0, output: 0, cached: 0 };
   const events = /* @__PURE__ */ new Map();
-  for (const line of content.split("\n")) {
+  for (const line of lines) {
     const position = offset;
     offset += Buffer.byteLength(line, "utf8") + 1;
     if (!line.trim()) {
@@ -166,10 +188,19 @@ function parseUsageEvents(content, source) {
     try {
       row = record(JSON.parse(line));
     } catch {
+      if (visit) {
+        try {
+          row = record(JSON.parse(line.trim()));
+        } catch {
+          console.error(`Malformed JSON line in ${transcriptPath}: ${line.trim().slice(0, 200)}`);
+        }
+        if (row) visit(row);
+      }
       partial = true;
       continue;
     }
-    if (!row) {
+    if (row) visit?.(row);
+    if (!row || !supported) {
       continue;
     }
     const payload = record(row.payload);
@@ -222,18 +253,16 @@ function parseUsageEvents(content, source) {
       events.set(key, { eventKey: key, occurredAt, ...usage, model: typeof message.model === "string" ? message.model : null });
     }
   }
+  if (!supported) return { events: [], status: "unavailable" };
   return { events: [...events.values()], status: partial ? "partial" : events.size > 0 ? "complete" : "unavailable" };
 }
 function parseTranscript(sessionId, transcriptPath, options) {
   const agentName = options?.agentName ?? "claude";
   if (agentName === "codex") {
-    return parseCodexTranscript(sessionId, transcriptPath);
+    return parseCodexTranscript(sessionId, transcriptPath, options?.onCodexRecord);
   }
   const fileStat = statSync(transcriptPath);
   const fileSize = fileStat.size;
-  const buffer = readFileSync(transcriptPath);
-  const content = buffer.toString("utf8");
-  const lines = content.split("\n");
   let firstTimestamp = null;
   let lastTimestamp = null;
   let turns = 0;
@@ -244,18 +273,7 @@ function parseTranscript(sessionId, transcriptPath, options) {
   let summary = null;
   let summarySource = "first_message";
   let model = null;
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      continue;
-    }
-    let parsed;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      console.error(`Malformed JSON line in ${transcriptPath}: ${trimmed.slice(0, 200)}`);
-      continue;
-    }
+  const usageDetails = readRows(transcriptLines(transcriptPath), agentName, transcriptPath, (parsed) => {
     const timestamp2 = parsed.timestamp;
     if (typeof timestamp2 === "string") {
       const ts = new Date(timestamp2).getTime();
@@ -287,7 +305,7 @@ function parseTranscript(sessionId, transcriptPath, options) {
         if (typeof message.model === "string") {
           model = message.model;
         }
-        usageRecords.push(parsed);
+        if (message.usage) usageRecords.push({ type, message: { role: message.role, id: message.id, usage: message.usage } });
         const content2 = message.content;
         if (Array.isArray(content2)) {
           for (const block of content2) {
@@ -312,7 +330,7 @@ function parseTranscript(sessionId, transcriptPath, options) {
         summarySource = "auto";
       }
     }
-  }
+  });
   if (summary === null && firstUserMessage !== null) {
     summary = truncateSummary(firstUserMessage);
   }
@@ -332,7 +350,7 @@ function parseTranscript(sessionId, transcriptPath, options) {
     durationMs,
     turns,
     ...collectClaudeUsage(usageRecords),
-    usageDetails: parseUsageEvents(content, agentName),
+    usageDetails,
     summary,
     summarySource,
     transcriptPath,
@@ -342,10 +360,9 @@ function parseTranscript(sessionId, transcriptPath, options) {
     model
   };
 }
-function parseCodexTranscript(sessionId, transcriptPath) {
+function parseCodexTranscript(sessionId, transcriptPath, onCodexRecord) {
   const fileStat = statSync(transcriptPath);
   const fileSize = fileStat.size;
-  const lines = readFileSync(transcriptPath, "utf8").split("\n");
   let firstTimestamp = null;
   let lastTimestamp = null;
   let project2 = "unknown";
@@ -357,18 +374,8 @@ function parseCodexTranscript(sessionId, transcriptPath) {
   let tokensCached = 0;
   const toolCounts = /* @__PURE__ */ new Map();
   const skills = /* @__PURE__ */ new Set();
-  for (const line of lines) {
-    const trimmed = line.trim();
-    if (!trimmed) {
-      continue;
-    }
-    let parsed;
-    try {
-      parsed = JSON.parse(trimmed);
-    } catch {
-      console.error(`Malformed JSON line in ${transcriptPath}: ${trimmed.slice(0, 200)}`);
-      continue;
-    }
+  const usageDetails = readRows(transcriptLines(transcriptPath), "codex", transcriptPath, (parsed) => {
+    onCodexRecord?.(parsed);
     const timestamp2 = parsed.timestamp;
     if (typeof timestamp2 === "string") {
       const ts = new Date(timestamp2).getTime();
@@ -387,7 +394,7 @@ function parseCodexTranscript(sessionId, transcriptPath) {
     }
     const payload = parsed.payload;
     if (!payload) {
-      continue;
+      return;
     }
     if (parsed.type === "session_meta" && typeof payload.cwd === "string") {
       project2 = payload.cwd;
@@ -409,7 +416,7 @@ function parseCodexTranscript(sessionId, transcriptPath) {
       }
     }
     if (parsed.type !== "response_item") {
-      continue;
+      return;
     }
     if (payload.type === "message" && payload.role === "user") {
       const text2 = extractCodexMessageText(payload.content);
@@ -433,7 +440,7 @@ function parseCodexTranscript(sessionId, transcriptPath) {
         }
       }
     }
-  }
+  });
   const summary = firstUserMessage ? truncateSummary(firstUserMessage) : "(untitled session)";
   const startedAt = firstTimestamp ?? Date.now();
   const endedAt = lastTimestamp ?? Date.now();
@@ -441,7 +448,7 @@ function parseCodexTranscript(sessionId, transcriptPath) {
     sessionId,
     project: displayProject(project2),
     agentName: "codex",
-    usageDetails: parseUsageEvents(readFileSync(transcriptPath, "utf8"), "codex"),
+    usageDetails,
     startedAt,
     endedAt,
     durationMs: endedAt - startedAt,
@@ -1363,7 +1370,7 @@ import os7 from "node:os";
 import path13 from "node:path";
 
 // src/agents/claude/archive.ts
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync as closeSync2, constants, fstatSync, openSync as openSync2, readSync as readSync2 } from "node:fs";
 import { basename, isAbsolute } from "node:path";
 
 // src/shared/payload.ts
@@ -1375,14 +1382,14 @@ function text(value) {
 }
 
 // src/agents/claude/registry.ts
-import { readdirSync, readFileSync as readFileSync2 } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 var registry = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "sessions");
 function presence(pid) {
   try {
     process.kill(pid, 0);
-    return object2(JSON.parse(readFileSync2(join(registry, `${pid}.json`), "utf8")));
+    return object2(JSON.parse(readFileSync(join(registry, `${pid}.json`), "utf8")));
   } catch {
     return void 0;
   }
@@ -1465,7 +1472,7 @@ function scanTitles(id, file, state, budget) {
   if (!file || !isAbsolute(file) || basename(file) !== id + ".jsonl") return;
   let fd;
   try {
-    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    fd = openSync2(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat4 = fstatSync(fd);
     if (!stat4.isFile()) return;
     if (state.ino !== stat4.ino || stat4.size < state.offset || stat4.size === state.offset && stat4.mtimeMs !== state.mtime) state.offset = 0;
@@ -1476,7 +1483,7 @@ function scanTitles(id, file, state, budget) {
     const buffer = Buffer.allocUnsafe(Math.min(BLOCK, stat4.size - start + 1));
     while (state.offset < stat4.size && state.offset - start < budget) {
       const from = Math.max(0, state.offset - 1);
-      const count3 = readSync(fd, buffer, 0, Math.min(buffer.length, stat4.size - from), from);
+      const count3 = readSync2(fd, buffer, 0, Math.min(buffer.length, stat4.size - from), from);
       if (!count3) break;
       const bytes = buffer.subarray(0, count3);
       const last = bytes.lastIndexOf(10);
@@ -1501,7 +1508,7 @@ function scanTitles(id, file, state, budget) {
   } catch {
     return void 0;
   } finally {
-    if (fd !== void 0) closeSync(fd);
+    if (fd !== void 0) closeSync2(fd);
   }
 }
 function applyClaudeTitles(db, data) {
@@ -1555,7 +1562,6 @@ function applyClaudeTitles(db, data) {
 }
 
 // src/agents/codex/skill.ts
-import { readFileSync as readFileSync3 } from "node:fs";
 function needsCodexJq(row) {
   const record2 = object2(row);
   if (record2?.type !== "response_item") return false;
@@ -1572,36 +1578,18 @@ function needsCodexJq(row) {
   const trimmed = content.trim();
   return !trimmed.startsWith("<skill>") || !trimmed.endsWith("</skill>") || trimmed.includes("<skill", 1) || /<name>\s|\s<\/name>/.test(trimmed);
 }
-function addCodexReadSkills(data, preserveJq = false) {
-  let raw;
-  try {
-    raw = readFileSync3(data.transcriptPath, "utf8");
-  } catch {
-    return !preserveJq;
+function collectCodexReadSkills(value, skills) {
+  const row = object2(value);
+  const payload = object2(row?.payload);
+  if (row?.type !== "event_msg" || payload?.type !== "item_completed") return;
+  const item = object2(payload.item);
+  if (item?.type !== "CommandExecution" || item.status !== "completed" || item.exit_code !== 0 || !Array.isArray(item.parsed_cmd)) return;
+  for (const command of item.parsed_cmd) {
+    const read = object2(command);
+    if (read?.type !== "read" || typeof read.path !== "string") continue;
+    const match = /(?:^|\/)skills\/([^/]+)\/SKILL\.md$/.exec(read.path);
+    if (match) skills.add(match[1]);
   }
-  const skills = /* @__PURE__ */ new Set();
-  for (const line of raw.split("\n")) {
-    if (!line.includes('"item_completed"') && !(preserveJq && line.includes('"user"'))) continue;
-    let row;
-    try {
-      row = object2(JSON.parse(line));
-    } catch {
-      continue;
-    }
-    if (preserveJq && needsCodexJq(row)) return false;
-    const payload = object2(row?.payload);
-    if (row?.type !== "event_msg" || payload?.type !== "item_completed") continue;
-    const item = object2(payload.item);
-    if (item?.type !== "CommandExecution" || item.status !== "completed" || item.exit_code !== 0 || !Array.isArray(item.parsed_cmd)) continue;
-    for (const command of item.parsed_cmd) {
-      const read = object2(command);
-      if (read?.type !== "read" || typeof read.path !== "string") continue;
-      const match = /(?:^|\/)skills\/([^/]+)\/SKILL\.md$/.exec(read.path);
-      if (match) skills.add(match[1]);
-    }
-  }
-  if (skills.size) data.skills = [.../* @__PURE__ */ new Set([...data.skills ?? [], ...skills])];
-  return true;
 }
 
 // src/agents/codex/threads.ts
@@ -1829,7 +1817,7 @@ function parseCursorHook(input, observedAt) {
 }
 
 // src/agents/cursor/titles.ts
-import { lstatSync, readdirSync as readdirSync3, readFileSync as readFileSync4 } from "node:fs";
+import { lstatSync, readdirSync as readdirSync3, readFileSync as readFileSync2 } from "node:fs";
 import { homedir as homedir4 } from "node:os";
 import { join as join3 } from "node:path";
 function directories(root) {
@@ -1854,7 +1842,7 @@ var cursorTitles = (sessions) => {
     if (!file) continue;
     try {
       if (!lstatSync(file).isFile()) continue;
-      const meta = object2(JSON.parse(readFileSync4(file, "utf8")));
+      const meta = object2(JSON.parse(readFileSync2(file, "utf8")));
       const title = text(meta?.title)?.trim();
       if (title && !meta?.isSubagent && meta?.hasConversation !== false) titles.set(id, title);
     } catch {
@@ -2192,7 +2180,7 @@ function parseGrokHook(input, observedAt) {
 }
 
 // src/agents/grok/session.ts
-import { lstatSync as lstatSync2, readdirSync as readdirSync4, readFileSync as readFileSync5, realpathSync } from "node:fs";
+import { lstatSync as lstatSync2, readdirSync as readdirSync4, readFileSync as readFileSync3, realpathSync } from "node:fs";
 import { readdir, readFile as readFile2, stat as stat2 } from "node:fs/promises";
 import os3 from "node:os";
 import path6 from "node:path";
@@ -2306,7 +2294,7 @@ function grokTitles(sessions) {
       if (!actual.startsWith(root + path6.sep) || path6.basename(actual) !== id) continue;
       const file = path6.join(actual, "summary.json");
       if (!lstatSync2(file).isFile()) continue;
-      const summary = parseSummaryPayload(readFileSync5(file, "utf8"), id);
+      const summary = parseSummaryPayload(readFileSync3(file, "utf8"), id);
       const title = text(summary?.generated_title)?.trim();
       if (title && !text(summary?.session_kind)?.startsWith("subagent")) titles.set(id, title);
     } catch {
@@ -2695,7 +2683,7 @@ function parseKimiHook(input, observedAt) {
 }
 
 // src/agents/kimi/session.ts
-import { lstatSync as lstatSync3, readFileSync as readFileSync6, realpathSync as realpathSync2 } from "node:fs";
+import { lstatSync as lstatSync3, readFileSync as readFileSync4, realpathSync as realpathSync2 } from "node:fs";
 import { readFile as readFile4, realpath, stat as stat3 } from "node:fs/promises";
 import os4 from "node:os";
 import path8 from "node:path";
@@ -2823,7 +2811,7 @@ function kimiTitles(sessions) {
     root = path8.join(realpathSync2(home), "sessions");
     const index = path8.join(home, "session_index.jsonl");
     if (!lstatSync3(index).isFile()) return titles;
-    entries = sessionIndex(readFileSync6(index, "utf8"));
+    entries = sessionIndex(readFileSync4(index, "utf8"));
   } catch {
     return titles;
   }
@@ -2835,7 +2823,7 @@ function kimiTitles(sessions) {
       if (!inside(root, actual) || path8.basename(actual) !== id) continue;
       const file = path8.join(actual, "state.json");
       if (!lstatSync3(file).isFile()) continue;
-      const state = object2(JSON.parse(readFileSync6(file, "utf8")));
+      const state = object2(JSON.parse(readFileSync4(file, "utf8")));
       if (state?.id !== id) continue;
       const title = sessionTitle2(state);
       if (title !== void 0) titles.set(id, title);
@@ -3919,9 +3907,23 @@ async function archiveLargeStop(input) {
   if (!stat4?.isFile() || stat4.size < 8 * 1024 * 1024) return false;
   return runDiskMode(id, file, PLUGIN_ROOT ? "codex" : "claude", true);
 }
+function readSession(sessionId, transcriptPath, agentName, options = {}) {
+  const skills = /* @__PURE__ */ new Set();
+  let requiresJq = false;
+  const parsed = parseTranscript(sessionId, transcriptPath, {
+    agentName,
+    onCodexRecord(row) {
+      if (options.preserveJq) requiresJq ||= needsCodexJq(row);
+      collectCodexReadSkills(row, skills);
+    }
+  });
+  const target = options.raw ?? parsed;
+  if (skills.size) target.skills = [.../* @__PURE__ */ new Set([...target.skills ?? [], ...skills])];
+  return { parsed, requiresJq };
+}
 async function runDiskMode(sessionId, transcriptPath, agentName, preserveJq = false) {
-  const parsed = parseTranscript(sessionId, transcriptPath, { agentName });
-  if (agentName === "codex" && !addCodexReadSkills(parsed, preserveJq)) return false;
+  const { parsed, requiresJq } = readSession(sessionId, transcriptPath, agentName, { preserveJq });
+  if (requiresJq) return false;
   if (preserveJq && parsed.summarySource === "first_message" && parsed.summary.length === 140 && /[\uD800-\uDBFF]/.test(parsed.summary)) return false;
   if (preserveJq && agentName === "claude") {
     if (parsed.usageDetails?.status === "partial") return false;
@@ -3938,12 +3940,11 @@ function applyTranscriptUsage(data) {
   const agentName = data.agentName ?? "";
   if (!transcriptUsageAgents.has(agentName)) return;
   try {
-    const parsed = parseTranscript(data.sessionId, data.transcriptPath, { agentName });
+    const { parsed } = readSession(data.sessionId, data.transcriptPath, agentName, { raw: data });
     data.tokensInput = parsed.tokensInput;
     data.tokensOutput = parsed.tokensOutput;
     data.tokensCached = parsed.tokensCached;
     data.usageDetails = parsed.usageDetails;
-    if (agentName === "codex") addCodexReadSkills(data);
   } catch {
     data.usageDetails = { events: [], status: "unavailable" };
   }
