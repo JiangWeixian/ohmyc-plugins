@@ -11,6 +11,7 @@ import path from 'node:path'
 
 import type { ParsedSessionData } from '@ohmyc/timeline/schema'
 import { addCodexReadSkills } from './agents/codex/skill'
+import { applyCodexNames } from './agents/codex/threads'
 import { parseCursorHook } from './agents/cursor/hooks'
 import { hydrateCursor } from './agents/cursor/transcript'
 import { parseGrokHook } from './agents/grok/hooks'
@@ -80,14 +81,9 @@ cli.help()
 cli.parse()
 
 async function runDiskMode(sessionId: string, transcriptPath: string, agentName: string): Promise<void> {
-  const db = openDatabase()
-  try {
-    const parsed = parseTranscript(sessionId, transcriptPath, { agentName })
-    if (agentName === 'codex') addCodexReadSkills(parsed)
-    createWriter(db).writeSession(parsed)
-  } finally {
-    closeDatabase(db)
-  }
+  const parsed = parseTranscript(sessionId, transcriptPath, { agentName })
+  if (agentName === 'codex') addCodexReadSkills(parsed)
+  await archiveSession(parsed)
 }
 
 const transcriptUsageAgents = new Set(['claude', 'claude-cli', 'codex'])
@@ -110,8 +106,13 @@ function applyTranscriptUsage(data: ParsedSessionData): void {
 async function runRawMode(): Promise<void> {
   const data = await readJsonStdin('--raw') as ParsedSessionData
   applyTranscriptUsage(data)
+  await archiveSession(data)
+}
+
+async function archiveSession(data: ParsedSessionData): Promise<void> {
   const db = openDatabase()
   try {
+    if (data.agentName === 'codex') await applyCodexNames(db, data)
     createWriter(db).writeSession(data)
   } finally {
     closeDatabase(db)

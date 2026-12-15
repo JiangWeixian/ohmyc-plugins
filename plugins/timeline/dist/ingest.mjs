@@ -1407,6 +1407,66 @@ function addCodexReadSkills(data) {
   if (skills.length) data.skills = [.../* @__PURE__ */ new Set([...data.skills ?? [], ...skills])];
 }
 
+// src/agents/codex/threads.ts
+import { readdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+async function readCodexThreads(read) {
+  try {
+    const codexHome = process.env.CODEX_HOME || join(process.env.HOME || homedir(), ".codex");
+    const versions = readdirSync(codexHome).map((name) => /^state_(\d+)\.sqlite$/.exec(name)).filter((match) => match !== null).sort((a, b) => Number(a[1]) - Number(b[1]));
+    const latest = versions.at(-1);
+    if (!latest) return;
+    const { DatabaseSync } = await import("node:sqlite");
+    const state = new DatabaseSync(join(codexHome, latest[0]), { readOnly: true });
+    try {
+      state.exec("BEGIN");
+      const names2 = state.prepare("SELECT name FROM threads WHERE id = ?");
+      return read((id) => text(names2.get(id)?.name)?.trim(), state);
+    } finally {
+      state.close();
+    }
+  } catch {
+    return void 0;
+  }
+}
+async function applyCodexNames(db, data) {
+  const archived = db.prepare(`
+    SELECT session_id, CASE WHEN summary_source = 'auto' THEN summary END AS name
+    FROM sessions WHERE agent_name = 'codex' AND session_id <> ?
+  `).all(data.sessionId);
+  const result = await readCodexThreads((nameFor) => {
+    const changes = [];
+    for (const row of archived) {
+      const next = nameFor(row.session_id);
+      if (next && next !== row.name) changes.push([next, row.session_id]);
+    }
+    return { name: nameFor(data.sessionId), changes };
+  });
+  if (result?.changes.length) {
+    const update = db.prepare(`
+      UPDATE sessions SET summary = ?, summary_source = 'auto'
+      WHERE agent_name = 'codex' AND session_id = ?
+    `);
+    db.transaction(() => {
+      for (const change of result.changes) update.run(...change);
+    })();
+  }
+  let name = result?.name;
+  if (!name) {
+    const previous = db.prepare(`
+      SELECT summary FROM sessions
+      WHERE session_id = ? AND agent_name = 'codex' AND summary_source = 'auto'
+    `).get(data.sessionId);
+    const saved = text(object2(previous)?.summary)?.trim();
+    if (saved !== "(untitled session)") name = saved;
+  }
+  if (name) {
+    data.summary = name;
+    data.summarySource = "auto";
+  }
+}
+
 // src/shared/collectors/skill.ts
 import path3 from "node:path";
 function skillFromReadPaths(input, output, cwd) {
@@ -2448,10 +2508,10 @@ import { fileURLToPath } from "node:url";
 
 // src/shared/assistant/wire.ts
 import { createConnection } from "node:net";
-import { homedir } from "node:os";
+import { homedir as homedir2 } from "node:os";
 import path8 from "node:path";
 function assistantSocketPath(home = process.env.OHMYC_HOME) {
-  return path8.join(home || path8.join(homedir(), ".config", "ohmyc"), "assistant-events.sock");
+  return path8.join(home || path8.join(homedir2(), ".config", "ohmyc"), "assistant-events.sock");
 }
 function encodeAssistantFrame(event) {
   return JSON.stringify({ ...event, v: 1 }) + "\n";
@@ -3431,14 +3491,9 @@ cli.command("", "Ingest a single session into the timeline DB").option("--sessio
 cli.help();
 cli.parse();
 async function runDiskMode(sessionId, transcriptPath, agentName) {
-  const db = openDatabase();
-  try {
-    const parsed = parseTranscript(sessionId, transcriptPath, { agentName });
-    if (agentName === "codex") addCodexReadSkills(parsed);
-    createWriter(db).writeSession(parsed);
-  } finally {
-    closeDatabase(db);
-  }
+  const parsed = parseTranscript(sessionId, transcriptPath, { agentName });
+  if (agentName === "codex") addCodexReadSkills(parsed);
+  await archiveSession(parsed);
 }
 var transcriptUsageAgents = /* @__PURE__ */ new Set(["claude", "claude-cli", "codex"]);
 function applyTranscriptUsage(data) {
@@ -3458,8 +3513,12 @@ function applyTranscriptUsage(data) {
 async function runRawMode() {
   const data = await readJsonStdin("--raw");
   applyTranscriptUsage(data);
+  await archiveSession(data);
+}
+async function archiveSession(data) {
   const db = openDatabase();
   try {
+    if (data.agentName === "codex") await applyCodexNames(db, data);
     createWriter(db).writeSession(data);
   } finally {
     closeDatabase(db);

@@ -3,12 +3,10 @@
 // Runs as a Codex hook: reads one hook payload on stdin and writes NDJSON
 // frames to OhMyC's event socket. It must never affect the turn, so it
 // prints nothing and always exits 0, whether or not OhMyC is listening.
-import { readdirSync } from 'node:fs'
-import { homedir } from 'node:os'
-import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { assistantSocketPath, sendAssistantEvents, type TurnOrder } from '../../shared/assistant/wire'
 import { object } from '../../shared/payload'
+import { readCodexThreads } from './threads'
 
 // SessionEnd hooks are killed after one second.
 const DEADLINE_MS = 800
@@ -69,25 +67,10 @@ export function frames(input: unknown, now: number, title = '') {
 const firstLine = (value: unknown) => text(value).split('\n')[0].slice(0, TITLE_MAX)
 
 /** The thread's name as Codex shows it, read from Codex's own state database. */
-async function threadTitle(sessionId: string, codexHome: string) {
-  try {
-    const versions = readdirSync(codexHome)
-      .map(name => /^state_(\d+)\.sqlite$/.exec(name))
-      .filter(match => match !== null)
-      .sort((a, b) => Number(a[1]) - Number(b[1]))
-    const latest = versions.at(-1)
-    if (!latest) return ''
-    const { DatabaseSync } = await import('node:sqlite')
-    const db = new DatabaseSync(path.join(codexHome, latest[0]), { readOnly: true })
-    try {
-      const row = db.prepare("SELECT COALESCE(NULLIF(name, ''), title) AS title FROM threads WHERE id = ?").get(sessionId)
-      return firstLine(row?.title)
-    } finally {
-      db.close()
-    }
-  } catch {
-    return ''
-  }
+async function threadTitle(sessionId: string) {
+  return firstLine(await readCodexThreads((nameFor, state) =>
+    nameFor(sessionId) ?? state.prepare('SELECT title FROM threads WHERE id = ?').get(sessionId)?.title,
+  ))
 }
 
 async function main() {
@@ -96,9 +79,7 @@ async function main() {
   let input = ''
   for await (const chunk of process.stdin) input += chunk
   const payload = object(JSON.parse(input))
-  const home = process.env.HOME || homedir()
-  const title = await threadTitle(text(payload?.session_id), process.env.CODEX_HOME || path.join(home, '.codex'))
-    || firstLine(payload?.prompt)
+  const title = await threadTitle(text(payload?.session_id)) || firstLine(payload?.prompt)
   const out = frames(payload, Date.now(), title)
   if (!out.length) return
   await sendAssistantEvents(assistantSocketPath(), out, DEADLINE_MS)
