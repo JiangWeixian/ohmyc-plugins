@@ -51,10 +51,12 @@ async function fixture(socketPath?: string, saved = new Map<string, unknown>()) 
   let wake: (() => void) | undefined
   const list = vi.fn(async ({ sessionID }: { sessionID: string }) =>
     [...pending.values()].filter(request => request.sessionID === sessionID))
+  const sessions = new Map<string, { id?: string; title?: string; location?: { directory: string } }>()
   const context = {
     location: { directory },
     session: { get: async ({ sessionID }: { sessionID: string }) => ({
       id: sessionID, parentID: sessionID === 'child' ? 'parent' : undefined, title: sessionID, location: { directory },
+      ...sessions.get(sessionID),
     }) },
     permission: { list },
     storage: {
@@ -100,11 +102,40 @@ async function fixture(socketPath?: string, saved = new Map<string, unknown>()) 
     disposers.push(dispose)
     return dispose
   }
-  return { listen, frames, start, ask, reply, emit, list, pending, saved,
+  return { listen, frames, start, ask, reply, emit, list, pending, saved, sessions,
     disconnect: () => peer?.destroy(), connectionCount: () => connections }
 }
 
 describe('OpenCode assistant transport and projection', () => {
+  it('updates only the renamed background root without replaying a turn', async () => {
+    const f = await fixture()
+    await f.listen()
+    f.start()
+    await vi.waitFor(() => expect(f.frames[0]?.type).toBe('syncPendingApprovals'))
+    f.emit('session.execution.started', { sessionID: 'A' }, { durable: { seq: 1 } })
+    f.emit('session.execution.succeeded', { sessionID: 'A' }, { durable: { seq: 2 } })
+    f.emit('session.execution.started', { sessionID: 'B' }, { durable: { seq: 1 } })
+    await vi.waitFor(() => expect(f.frames).toHaveLength(4))
+
+    const created = Date.now()
+    const rename = (sessionID: string, seq = 4) => f.emit('session.renamed',
+      { sessionID, title: 'Stale title' }, { id: `rename-${sessionID}-${seq}`, created, durable: { seq } })
+    f.sessions.set('A', { title: 'Renamed A' })
+    f.sessions.set('wrong', { id: 'A' })
+    f.sessions.set('outside', { location: { directory: '/elsewhere' } })
+    f.sessions.set('untitled', { title: 'New session - 2026-12-15T11:00:00.000Z' })
+    f.sessions.set('blank', { title: '   ' })
+    for (const id of ['child', 'wrong', 'outside', 'untitled', 'blank', 'A', 'A']) rename(id)
+    rename('A', 3)
+    f.emit('session.execution.succeeded', { sessionID: 'B' }, { durable: { seq: 2 } })
+    await vi.waitFor(() => expect(f.frames.at(-1)?.type).toBe('turnFinished'))
+    expect(f.frames.slice(4)).toEqual([
+      { v: 1, type: 'metadataUpdated', key: { agent: 'opencode', sessionId: 'A' },
+        eventId: 'rename-A-4', occurredAtMs: created, title: 'Renamed A' },
+      expect.objectContaining({ type: 'turnFinished', key: { agent: 'opencode', sessionId: 'B' } }),
+    ])
+  })
+
   it('finishes B in the shared workspace while A is still pending approval', async () => {
     const f = await fixture()
     await f.listen()
