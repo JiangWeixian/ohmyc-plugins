@@ -79,14 +79,26 @@ diff --git a/dist/chunk-FYCCZAWM.js b/dist/chunk-FYCCZAWM.js
 -    return parseCodexTranscript(sessionId, transcriptPath);
 +    return parseCodexTranscript(sessionId, transcriptPath, options);
    }
-@@ -133,5 +169,2 @@
+@@ -133,27 +169,14 @@
    const fileSize = fileStat.size;
 -  const buffer = readFileSync(transcriptPath);
 -  const content = buffer.toString("utf8");
 -  const lines = content.split("\n");
-   let firstTimestamp = null;
-@@ -146,14 +179,3 @@
-   let model = null;
+-  let firstTimestamp = null;
+-  let lastTimestamp = null;
+-  let turns = 0;
+-  let firstUserMessage = null;
++  const resume = options?.resume;
++  let firstTimestamp = resume?.startedAt ?? null;
++  let lastTimestamp = resume?.endedAt ?? null;
++  let turns = resume?.turns ?? 0;
++  let firstUserMessage = turns ? resume.summary : null;
+   const usageRecords = [];
+-  const toolCounts = /* @__PURE__ */ new Map();
+-  const skills = /* @__PURE__ */ new Set();
+-  let summary = null;
+-  let summarySource = "first_message";
+-  let model = null;
 -  for (const line of lines) {
 -    const trimmed = line.trim();
 -    if (!trimmed) {
@@ -99,24 +111,29 @@ diff --git a/dist/chunk-FYCCZAWM.js b/dist/chunk-FYCCZAWM.js
 -      console.error(`Malformed JSON line in ${transcriptPath}: ${trimmed.slice(0, 200)}`);
 -      continue;
 -    }
-+  const usageDetails = readRows(transcriptLines(transcriptPath), agentName, transcriptPath, (parsed) => {
++  const toolCounts = new Map(resume?.tools.map((tool) => [tool.toolName, tool.callCount]));
++  const skills = new Set(resume?.skills);
++  let summary = resume?.summarySource === "auto" && (turns || resume.summary !== "(untitled session)") ? resume.summary : null;
++  let summarySource = summary === null ? "first_message" : "auto";
++  let model = resume?.model ?? null;
++  const usageDetails = readRows(transcriptLines(transcriptPath, resume?.fileSize), agentName, transcriptPath, (parsed) => {
      const timestamp = parsed.timestamp;
-@@ -189,3 +211,3 @@
+@@ -189,3 +212,3 @@
          }
 -        usageRecords.push(parsed);
 +        if (message.usage) usageRecords.push({ type, message: { role: message.role, id: message.id, usage: message.usage } });
          const content2 = message.content;
-@@ -214,3 +236,3 @@
+@@ -214,3 +237,3 @@
      }
 -  }
-+  });
++  }, resume);
    if (summary === null && firstUserMessage !== null) {
-@@ -234,3 +256,3 @@
+@@ -234,3 +257,3 @@
      ...collectClaudeUsage(usageRecords),
 -    usageDetails: parseUsageEvents(content, agentName),
 +    usageDetails,
      summary,
-@@ -244,29 +266,18 @@
+@@ -244,29 +267,18 @@
  }
 -function parseCodexTranscript(sessionId, transcriptPath) {
 +function parseCodexTranscript(sessionId, transcriptPath, { onCodexRecord, resume }) {
@@ -160,22 +177,22 @@ diff --git a/dist/chunk-FYCCZAWM.js b/dist/chunk-FYCCZAWM.js
 +  const usageDetails = readRows(transcriptLines(transcriptPath, resume?.fileSize), "codex", transcriptPath, (parsed) => {
 +    onCodexRecord?.(parsed);
      const timestamp = parsed.timestamp;
-@@ -289,3 +300,3 @@
+@@ -289,3 +301,3 @@
      if (!payload) {
 -      continue;
 +      return;
      }
-@@ -311,3 +322,3 @@
+@@ -311,3 +323,3 @@
      if (parsed.type !== "response_item") {
 -      continue;
 +      return;
      }
-@@ -335,3 +346,3 @@
+@@ -335,3 +347,3 @@
      }
 -  }
 +  }, resume);
    const summary = firstUserMessage ? truncateSummary(firstUserMessage) : "(untitled session)";
-@@ -343,3 +354,3 @@
+@@ -343,3 +355,3 @@
      agentName: "codex",
 -    usageDetails: parseUsageEvents(readFileSync(transcriptPath, "utf8"), "codex"),
 +    usageDetails,

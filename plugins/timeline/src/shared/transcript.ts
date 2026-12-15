@@ -23,11 +23,12 @@ function fingerprint(file: string, offset: number) {
 
 function reconciles(data: ParsedSessionData, resume?: ParsedSessionData) {
   if (data.usageDetails?.status !== 'complete') return false
+  if (data.agentName !== 'codex' && !data.turns && data.summary === '(untitled session)' && data.summarySource === 'auto') return false
   let input = resume?.tokensInput ?? 0
   let output = resume?.tokensOutput ?? 0
   let cached = resume?.tokensCached ?? 0
   for (const event of data.usageDetails.events) {
-    input += event.tokensInput + event.tokensCached
+    input += event.tokensInput + (data.agentName === 'codex' ? event.tokensCached : 0)
     output += event.tokensOutput
     cached += event.tokensCached
   }
@@ -38,7 +39,7 @@ export function discardCursor(db: SqliteDatabase, id: string) {
   db.prepare('DELETE FROM meta WHERE key = ?').run('jsonl:1:' + id)
 }
 
-export function transcriptCursor(db: SqliteDatabase, id: string, file: string, preserveJq: boolean) {
+export function transcriptCursor(db: SqliteDatabase, id: string, file: string, agent: string, preserveJq: boolean) {
   const stat = lstatSync(file)
   if (!stat.isFile() || stat.size < LARGE_TRANSCRIPT) return
   const key = 'jsonl:1:' + id
@@ -58,10 +59,11 @@ export function transcriptCursor(db: SqliteDatabase, id: string, file: string, p
       model, meta.value AS cursor
     FROM sessions s JOIN meta ON meta.key = ?
     JOIN usage_event_coverage c ON c.session_id = s.session_id AND c.source = s.agent_name
-    WHERE s.session_id = ? AND s.agent_name = 'codex' AND transcript_path = ?
+    WHERE s.session_id = ? AND s.agent_name = ? AND transcript_path = ?
       AND c.status = 'complete' AND c.updated_at = s.ingested_at
       AND c.reconciled_total = s.tokens_input + s.tokens_output
-  `).get(key, id, file) as (ParsedSessionData & { cursor: string }) | undefined
+        + CASE WHEN s.agent_name = 'codex' THEN 0 ELSE s.tokens_cached END
+  `).get(key, id, agent, file) as (ParsedSessionData & { cursor: string }) | undefined
   let resume: ParsedSessionData | undefined
   if (row && typeof original === 'number' && row.fileSize >= LARGE_TRANSCRIPT && row.fileSize <= stat.size) {
     const expected = stamp(row, original)
@@ -76,14 +78,19 @@ export function transcriptCursor(db: SqliteDatabase, id: string, file: string, p
 
   return {
     resume,
-    carriedTokens: resume && resume.tokensInput + resume.tokensOutput,
-    beforeWrite(data: ParsedSessionData, ingestedAt: number) {
-      const latest = lstatSync(file)
-      if (current() !== original || stat.dev !== latest.dev || stat.ino !== latest.ino
-        || stat.size !== latest.size || stat.mtimeMs !== latest.mtimeMs) throw staleTranscript
-      const next = reconciles(data, resume) && stamp(data, ingestedAt)
-      if (next) db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, next + stat.mtimeMs)
-      else discardCursor(db, id)
+    writeOptions(data: ParsedSessionData, carried: ParsedSessionData | undefined) {
+      const complete = reconciles(data, carried)
+      return {
+        carriedTokens: carried && carried.tokensInput + carried.tokensOutput + (agent === 'codex' ? 0 : carried.tokensCached),
+        beforeWrite(ingestedAt: number) {
+          const latest = lstatSync(file)
+          if (current() !== original || stat.dev !== latest.dev || stat.ino !== latest.ino
+            || stat.size !== latest.size || stat.mtimeMs !== latest.mtimeMs) throw staleTranscript
+          const next = complete && stamp(data, ingestedAt)
+          if (next) db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, next + stat.mtimeMs)
+          else discardCursor(db, id)
+        },
+      }
     },
   }
 }

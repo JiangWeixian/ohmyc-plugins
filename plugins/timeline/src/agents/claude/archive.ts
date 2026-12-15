@@ -121,3 +121,24 @@ export function applyClaudeTitles(db: SqliteDatabase, data: ParsedSessionData) {
     })()
   }
 }
+
+export function carryClaudeUsage(db: SqliteDatabase, data: ParsedSessionData, resume: ParsedSessionData) {
+  const previous = db.prepare(`
+    SELECT tokens_input, tokens_output, tokens_cached FROM token_usage_events
+    WHERE source = ? AND session_id = ? AND event_key = ?
+  `)
+  const carried = { ...resume }
+  for (const event of data.usageDetails?.events ?? []) {
+    if (!event.eventKey.startsWith('message:')) continue
+    const old = previous.get(data.agentName, data.sessionId, event.eventKey) as
+      { tokens_input: number; tokens_output: number; tokens_cached: number } | undefined
+    if (!old) continue
+    carried.tokensInput -= old.tokens_input
+    carried.tokensOutput -= old.tokens_output
+    carried.tokensCached -= old.tokens_cached
+  }
+  data.tokensInput += carried.tokensInput
+  data.tokensOutput += carried.tokensOutput
+  data.tokensCached += carried.tokensCached
+  return carried
+}

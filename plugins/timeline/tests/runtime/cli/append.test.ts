@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -12,17 +12,19 @@ const start = '2026-06-13T01:00:03.987Z'
 const end = '2026-06-13T01:00:05.321Z'
 let home: string
 let file: string
+let rootKey: 'PLUGIN_ROOT' | 'CLAUDE_PLUGIN_ROOT'
 
 beforeEach(() => {
   home = mkdtempSync(join(tmpdir(), 'timeline-append-'))
   file = join(home, 'rollout-' + id + '.jsonl')
+  rootKey = 'PLUGIN_ROOT'
 })
 afterEach(() => rmSync(home, { recursive: true, force: true }))
 
 function stop(output = home) {
   return execFileSync(process.execPath, [entry, '--stop'], {
     input: JSON.stringify({ hook_event_name: 'Stop', session_id: id, transcript_path: file }),
-    env: { PATH: process.env.PATH, HOME: home, OHMYC_HOME: output, PLUGIN_ROOT: home },
+    env: { PATH: process.env.PATH, HOME: home, OHMYC_HOME: output, [rootKey]: home },
     encoding: 'utf8', stdio: 'pipe',
   }).trim()
 }
@@ -96,4 +98,36 @@ it('replays a rewritten Codex prefix and a split record, then detects a counter 
   expect(after).toEqual({ ...archive(join(home, 'fresh')), firstWrite: after.firstWrite })
   appendFileSync(file, count(4))
   expect(archive()).toMatchObject({ session: { tokens_input: 4 }, coverage: { status: 'partial' } })
+})
+
+it('replaces repeated Claude usage and picks up a late title without rewriting earlier events', () => {
+  rootKey = 'CLAUDE_PLUGIN_ROOT'
+  const project = join(home, '.claude/projects/-work')
+  mkdirSync(project, { recursive: true })
+  file = join(project, id + '.jsonl')
+  const line = (row: object) => JSON.stringify(row) + '\n'
+  const prompt = (content: string) => line({ type: 'user', message: { role: 'user', content } })
+  const reply = (id: string, timestamp: string, usage: object, content: object[] = []) =>
+    line({ type: 'assistant', timestamp, message: { role: 'assistant', id, model: 'demo', usage, content } })
+  writeFileSync(file, padding + prompt('First')
+    + reply('a', start, { input_tokens: 4, output_tokens: 1 }, [{ type: 'tool_use', name: 'Skill', input: { skill: 'demo' } }])
+    + reply('b', start, { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 17 })
+    + line({ type: 'system', subtype: 'away_summary', content: 'Away' }))
+  const before = archive()
+  appendFileSync(file, prompt('Next') + reply('b', end, { iterations: [
+    { input_tokens: 5, output_tokens: 2, cache_creation_input_tokens: 6 },
+    { input_tokens: 3, output_tokens: 1, cache_read_input_tokens: 4 },
+  ] }) + reply('c', end, { input_tokens: 1, output_tokens: 3 }))
+  const after = archive()
+  expect(after).toMatchObject({
+    session: { turns: 2, summary: 'Away', tokens_input: 13, tokens_output: 7, tokens_cached: 10 },
+    tools: [{ tool_name: 'Skill', call_count: 1 }],
+    skills: [{ skill_name: 'demo' }],
+    coverage: { status: 'complete', reconciled_total: 30 },
+  })
+  expect(after).toEqual({ ...archive(join(home, 'fresh')), firstWrite: before.firstWrite })
+  appendFileSync(file, line({ type: 'custom-title', sessionId: id, customTitle: 'Manual' }))
+  const renamed = archive()
+  expect(renamed).toMatchObject({ session: { summary: 'Manual' }, events: after.events, firstWrite: before.firstWrite })
+  expect(archive()).toEqual(renamed)
 })
