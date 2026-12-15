@@ -41,11 +41,15 @@ function fixture(storage = new Map<string, any>()) {
   const trees: any[] = []
   const log = vi.fn()
   const existingSessions = new Set<string>()
-  const runtime = createOpenCodeV2Runtime(ctx as any, { writeTree: async tree => { trees.push(tree) }, hasExistingSession: id => existingSessions.has(id), log })
+  const updateTitle = vi.fn()
+  const runtime = createOpenCodeV2Runtime(ctx as any, {
+    writeTree: async tree => { trees.push(tree) },
+    hasExistingSession: id => existingSessions.has(id), updateTitle, log,
+  })
   const event = (type = 'session.execution.succeeded', sessionID = 'root', data = {}) => runtime.handleEvent({
     id: 'evt_test', type, created: 30, location: { directory: '/workspace/project' }, data: { sessionID, ...data },
   } as any)
-  return { storage, infos, contexts, ctx, trees, log, runtime, event, existingSessions }
+  return { storage, infos, contexts, ctx, trees, log, runtime, event, existingSessions, updateTitle }
 }
 
 describe('OpenCode v2 collection', () => {
@@ -145,6 +149,21 @@ describe('OpenCode v2 collection', () => {
     const f = fixture()
     f.existingSessions.add('root')
     await f.event()
+    expect(f.trees).toEqual([])
+  })
+
+  it('refreshes only a verified root title even when message history is unavailable', async () => {
+    const f = fixture()
+    f.ctx.session.context.mockRejectedValue(new Error('history unavailable'))
+    f.infos.root.title = 'Current title'
+    f.infos.child.title = 'Unrelated child'
+    await f.event('session.renamed', 'root', { title: 'Older event' })
+    await f.event('session.renamed', 'child')
+    f.infos.root.title = '  '
+    await f.event('session.renamed')
+    delete f.infos.root
+    await f.event('session.renamed')
+    expect(f.updateTitle.mock.calls).toEqual([['root', 'Current title']])
     expect(f.trees).toEqual([])
   })
 
