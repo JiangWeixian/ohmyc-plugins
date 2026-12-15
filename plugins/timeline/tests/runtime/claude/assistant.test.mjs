@@ -27,11 +27,9 @@ describe('Claude assistant bridge', () => {
 
   it.each([
     { title: 'workspace-1', rows: [] },
-    {
-      title: 'Archived user name',
-      large: true,
-      rows: [{ type: 'ai-title', aiTitle: 'New suggestion' }],
-    },
+    { title: 'Archived user name', large: 'cached', rows: [{ type: 'ai-title', aiTitle: 'New suggestion' }] },
+    { title: 'Cold user name', large: 'cold', rows: [{ type: 'ai-title', aiTitle: 'New suggestion' }] },
+    { title: 'Updated user name', large: 'stale', rows: [{ type: 'ai-title', aiTitle: 'New suggestion' }] },
     {
       title: 'User title',
       host: { name: 'User title', nameSource: 'user' },
@@ -76,9 +74,13 @@ describe('Claude assistant bridge', () => {
       }))
       const transcript = [{ ...prompt, sessionId, promptId }, ...rows.map(row => ({ sessionId, ...row }))]
       if (large) {
-        writeFileSync(file, JSON.stringify({ sessionId, type: 'custom-title', customTitle: 'Archived user name' }) + '\n')
-        execFileSync(process.execPath, [path.join(root, 'dist/ingest.mjs'), '--session-id', sessionId, '--transcript-path', file],
-          { env: { HOME: home, OHMYC_HOME: home, CLAUDE_CONFIG_DIR: home } })
+        const rename = customTitle => appendFileSync(file, JSON.stringify({ sessionId, type: 'custom-title', customTitle }) + '\n')
+        if (large !== 'cold') {
+          rename('Archived user name')
+          execFileSync(process.execPath, [path.join(root, 'dist/ingest.mjs'), '--session-id', sessionId, '--transcript-path', file],
+            { env: { HOME: home, OHMYC_HOME: home, CLAUDE_CONFIG_DIR: home } })
+        }
+        if (large !== 'cached') rename(title)
         appendFileSync(file, JSON.stringify({ sessionId, type: 'system', content: 'x'.repeat(8 * 1024 * 1024) }) + '\n')
       }
       appendFileSync(file, transcript.map(row => JSON.stringify(row)).join('\n') + '\n')
@@ -97,8 +99,9 @@ describe('Claude assistant bridge', () => {
         vi.stubEnv('OHMYC_HOME', home)
         const binding = paneTitle(sessionId, file)
         const derived = { name: 'workspace-1', nameSource: 'derived' }
-        expect.soft(binding(derived)).toBe('Archived user name')
+        expect.soft(binding(derived)).toBe(title)
         appendFileSync(file, JSON.stringify({ sessionId, type: 'custom-title', customTitle: 'New name' }) + '\n')
+        expect(binding(derived)).toBe('New name')
         expect(binding(derived)).toBe('New name')
       }
     } finally {

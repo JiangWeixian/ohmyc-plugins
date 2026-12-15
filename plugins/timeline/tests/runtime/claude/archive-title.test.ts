@@ -3,7 +3,8 @@ import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { paneTitle } from '../../../src/agents/claude/transcript'
 
 const root = resolve(import.meta.dirname, '../../..')
 const a = '018bcfe5-6800-7000-8000-000000000001'
@@ -27,7 +28,7 @@ describe('built Claude archive titles', () => {
       '--transcript-path', file(id), '--agent-name', agent], { env })
   }
   function snapshot(id: string) {
-    const db = new DatabaseSync(join(home, 'archive', 'timeline.db'), { readOnly: true })
+    const db = new DatabaseSync(join(env.OHMYC_HOME!, 'timeline.db'), { readOnly: true })
     try {
       return {
         session: db.prepare('SELECT * FROM sessions WHERE session_id = ?').get(id),
@@ -54,7 +55,82 @@ describe('built Claude archive titles', () => {
       } },
     )
   })
-  afterEach(() => rmSync(home, { recursive: true, force: true }))
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    rmSync(home, { recursive: true, force: true })
+  })
+
+  it('refreshes a live pane when a user name arrives only through the archive', () => {
+    vi.stubEnv('OHMYC_HOME', env.OHMYC_HOME)
+    const host = { nameSource: 'derived', name: 'project-1' }
+    append(a, { type: 'ai-title', aiTitle: 'AI' })
+    const current = paneTitle(a, file(a))
+    expect(current(host)).toBe('AI')
+    for (const name of ['Manual', 'Renamed']) {
+      registry(a, 'user', name)
+      disk(a)
+      registry(a, host.nameSource, host.name)
+      expect(snapshot(a).session?.summary).toBe(name)
+      expect.soft(current(host)).toBe(name)
+      expect.soft(current(host)).toBe(name)
+      expect.soft(paneTitle(a, file(a))(host)).toBe(name)
+    }
+    rmSync(file(a))
+    expect(current(host)).toBe('Renamed')
+  })
+
+  it('recovers an archived user name after a gap without overriding a newer local rename', () => {
+    const host = { nameSource: 'derived', name: 'project-1' }
+    registry(a, 'user', 'Manual')
+    disk(a)
+    registry(a, host.nameSource, host.name)
+    vi.stubEnv('OHMYC_HOME', join(home, 'unavailable'))
+    append(a, { type: 'ai-title', aiTitle: 'AI' })
+    const current = paneTitle(a, file(a))
+    expect(current(host)).toBe('AI')
+    vi.stubEnv('OHMYC_HOME', env.OHMYC_HOME)
+    expect.soft(current(host)).toBe('Manual')
+    expect.soft(current(host)).toBe('Manual')
+    expect(current({ nameSource: 'user', name: 'Live' })).toBe('Live')
+    append(a, { type: 'system', content: 'More activity' })
+    disk(a)
+    expect(snapshot(a).session?.summary).toBe('Manual')
+    expect.soft(current(host)).toBe('Live')
+
+    vi.stubEnv('OHMYC_HOME', join(home, 'unavailable'))
+    append(a, { type: 'custom-title', customTitle: 'Local' })
+    const renamed = paneTitle(a, file(a))
+    expect(renamed(host)).toBe('Local')
+    vi.stubEnv('OHMYC_HOME', env.OHMYC_HOME)
+    expect(renamed(host)).toBe('Local')
+  })
+
+  it('matches a fresh archive after an in-place title rewrite and another turn', () => {
+    function rewrite(customTitle: string, input: number) {
+      writeFileSync(file(a), '')
+      append(a, { type: 'custom-title', customTitle },
+        { type: 'user', message: { role: 'user', content: 'First' } },
+        { type: 'assistant', timestamp: '2026-04-30T10:00:03Z',
+          message: { role: 'assistant', id: 'one', usage: { input_tokens: input } } },
+        { type: 'system', content: 'x'.repeat(8 * 1024 * 1024) })
+    }
+    rewrite('Name-A', 2)
+    disk(a)
+    expect(snapshot(a).session?.summary).toBe('Name-A')
+    const inode = statSync(file(a)).ino
+    rewrite('Name-B', 7)
+    append(a, { type: 'user', message: { role: 'user', content: 'Second' } },
+      { type: 'assistant', timestamp: '2026-04-30T10:00:05Z',
+        message: { role: 'assistant', id: 'two', usage: { input_tokens: 9 } } })
+    expect(statSync(file(a)).ino).toBe(inode)
+    disk(a)
+    const updated = snapshot(a).session
+    env.OHMYC_HOME = join(home, 'fresh')
+    disk(a)
+    const fresh = snapshot(a).session
+    expect(fresh).toMatchObject({ summary: 'Name-B', turns: 2, tokens_input: 16 })
+    expect(updated).toEqual({ ...fresh, ingested_at: updated?.ingested_at })
+  })
 
   it('uses the matching main session AI title on the jq path and custom title on disk', () => {
     registry(a, 'derived', 'project-1')
