@@ -43,6 +43,11 @@ it.each(['grok', 'kimi'])('keeps a late %s rename across another Stop and missin
       stop('b')
       expect(row.get(host + ':a')).toEqual({ ...before, summary: 'Manual' })
       expect(row.get(host + ':b')).toMatchObject({ summary: 'Generated b' })
+      writeFileSync(metadata('a'), JSON.stringify(host === 'grok'
+        ? { info: { id: 'a' }, chat_format_version: 1, session_summary: 'Prompt' }
+        : { id: 'a', title: 'Prompt', titleKind: 'replaceable' }))
+      stop('b')
+      expect(row.get(host + ':a')).toEqual({ ...before, summary: 'Manual' })
       rmSync(metadata('a'))
       stop('a')
       expect(row.get(host + ':a')).toMatchObject({ summary: 'Manual' })
