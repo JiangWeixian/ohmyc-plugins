@@ -1,5 +1,9 @@
 import { Database } from 'bun:sqlite'
 import path from 'node:path'
+import {
+  assistantMessageUpdatedEvent, messagePartUpdatedEvent, sessionCreatedEvent, sessionIdleEvent,
+  sessionTitleUpdatedEvent, userMessageUpdatedEvent,
+} from '../../fixtures/events'
 
 const plugin = (await import(path.resolve(import.meta.dirname, '../../../dist/index.js'))).default
 const location = { directory: '/workspace/project' }
@@ -55,11 +59,48 @@ await emit('new', 'session.renamed', 'No turns yet')
 const renamed = snapshot()
 titles.delete('A')
 await emit('A', 'session.execution.succeeded')
+const unavailable = snapshot()
+await emit('A', 'session.execution.succeeded', sessionCreatedEvent.properties.info.title)
 const missing = snapshot()
 storage.clear()
 await emit('B', 'session.renamed', 'After restart')
 await emit('C', 'session.renamed', 'Wrong agent')
 const restarted = snapshot()
 await emit('B', 'session.execution.succeeded', 'Renamed while offline')
-console.log(JSON.stringify({ initial, generated, renamed, missing, restarted, resumed: snapshot() }))
+const resumed = snapshot()
+
+const cfg = { directory: location.directory, project: { worktree: location.directory }, client: {} }
+const v1 = await plugin.server(cfg)
+for (const event of [sessionCreatedEvent, userMessageUpdatedEvent, messagePartUpdatedEvent,
+  assistantMessageUpdatedEvent, sessionIdleEvent]) await v1.event({ event })
+db.exec("UPDATE sessions SET ended_at = 30, duration_ms = 29, ingested_at = 31 WHERE session_id = 'test-session-001'")
+const before = snapshot()
+await v1.event({ event: sessionTitleUpdatedEvent })
+await v1.dispose()
+const after = snapshot()
+const manual = structuredClone(sessionTitleUpdatedEvent)
+manual.properties.info.title = 'Manual rename'
+const v1Resumed = await plugin.server(cfg)
+await v1Resumed.event({ event: manual })
+await v1Resumed.dispose()
+const cold = snapshot()
+const v1Hydrated = await plugin.server({ ...cfg, client: { session: {
+  get: async () => ({ data: manual.properties.info }),
+  messages: async () => ({ data: [] }), children: async () => ({ data: [] }),
+} } })
+await v1Hydrated.event({ event: manual })
+await v1Hydrated.dispose()
+const hydrated = snapshot()
+const v1Idle = await plugin.server({ ...cfg, client: { session: {
+  get: async () => ({ data: { ...manual.properties.info, title: undefined } }),
+  messages: async () => ({ data: [
+    { info: userMessageUpdatedEvent.properties.info, parts: [messagePartUpdatedEvent.properties.part] },
+    { info: assistantMessageUpdatedEvent.properties.info, parts: [] },
+  ] }),
+  children: async () => ({ data: [] }),
+} } })
+await v1Idle.event({ event: sessionIdleEvent })
+await v1Idle.dispose()
+console.log(JSON.stringify({ initial, generated, renamed, unavailable, missing, restarted, resumed,
+  before, after, cold, hydrated, idle: snapshot() }))
 db.close()

@@ -1,5 +1,6 @@
 import type { Plugin } from '@opencode/plugin'
 import type { HydratedSessionNode } from './opencode'
+import { isDefaultSessionTitle } from './title'
 
 type Context = Pick<Plugin.Context, 'location' | 'session' | 'storage'>
 type Message = Awaited<ReturnType<Context['session']['context']>>[number]
@@ -82,7 +83,8 @@ export function createOpenCodeV2Runtime(
       // A rename can arrive after the last turn, even without a complete history.
       const info = await ctx.session.get({ sessionID })
       const title = info.title?.trim()
-      if (!title || info.id !== sessionID || info.parentID || info.location.directory !== ctx.location.directory) return
+      if (info.id !== sessionID || info.parentID || info.location.directory !== ctx.location.directory) return
+      if (!title || isDefaultSessionTitle(title)) return
       deps.updateTitle(sessionID, title)
       const previous = await saved(sessionID)
       if (previous) await save(sessionID, { ...previous, info: { ...previous.info, title } })
@@ -130,7 +132,8 @@ export function createOpenCodeV2Runtime(
       }
       const snapshot: Snapshot = {
         info: {
-          id: info.id, parentID: info.parentID, title: info.title?.trim() || previous?.info.title,
+          id: info.id, parentID: info.parentID,
+          title: isDefaultSessionTitle(info.title) ? previous?.info.title : info.title?.trim(),
           time: info.time, model: info.model, directory: info.location.directory,
         },
         messages: [...messages.values()],
