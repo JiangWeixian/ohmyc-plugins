@@ -1,9 +1,9 @@
+import { createHash } from 'node:crypto'
 import { closeSync, constants, fstatSync, openSync, readSync } from 'node:fs'
 import { basename, isAbsolute } from 'node:path'
 import type { ParsedSessionData, SqliteDatabase } from '@ohmyc/timeline'
 import { object, text } from '../../shared/payload'
 import { userNames } from './registry'
-import { sessionTitle } from './transcript'
 
 const BLOCK = 1024 * 1024
 const HISTORY_BUDGET = 16 * BLOCK
@@ -15,32 +15,39 @@ type Archived = {
   cursor: string | null
 }
 
-type Cursor = { offset: number, ino?: number, mtime?: number, custom?: string, ai?: string }
+type Cursor = { offset: number, ino?: number, mtime?: number, head?: string, custom?: string, ai?: string }
 
-function cursor(raw: string | null): Cursor {
+export function titleCursor(raw: string | null = null): Cursor {
   if (raw) {
     try {
       const value = JSON.parse(raw)
       if (Number.isSafeInteger(value?.offset) && value.offset >= 0) {
-        return { offset: value.offset, ino: value.ino, mtime: value.mtime, custom: text(value.custom), ai: text(value.ai) }
+        return {
+          offset: value.offset, ino: value.ino, mtime: value.mtime, head: text(value.head),
+          custom: text(value.custom), ai: text(value.ai),
+        }
       }
     } catch {}
   }
   return { offset: 0 }
 }
 
-function scanTitles(id: string, file: string, state: Cursor, budget: number) {
+export function scanTitles(id: string, file: string, state: Cursor, budget = Infinity) {
   if (!file || !isAbsolute(file) || basename(file) !== id + '.jsonl') return
   let fd
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     const stat = fstatSync(fd)
     if (!stat.isFile()) return
-    if (state.ino !== stat.ino || stat.size < state.offset
-      || (stat.size === state.offset && stat.mtimeMs !== state.mtime)) state.offset = 0
+    if (state.head && state.ino === stat.ino && state.offset === stat.size && state.mtime === stat.mtimeMs) {
+      return { bytes: 0, complete: true }
+    }
+    const head = Buffer.allocUnsafe(Math.min(4096, stat.size))
+    if (readSync(fd, head, 0, head.length, 0) !== head.length) return
+    const fingerprint = () => createHash('sha256').update(head.subarray(0, state.offset)).digest('hex')
+    if (state.ino !== stat.ino || stat.size <= state.offset || state.head !== fingerprint()) state.offset = 0
     state.ino = stat.ino
     state.mtime = stat.mtimeMs
-    if (state.offset === stat.size) return { bytes: 0, complete: true }
 
     const start = state.offset
     const buffer = Buffer.allocUnsafe(Math.min(BLOCK, stat.size - start + 1))
@@ -62,10 +69,13 @@ function scanTitles(id: string, file: string, state: Cursor, budget: number) {
         if (!line.includes('-title"')) continue
         try {
           const row = object(JSON.parse(line))
-          if (row) sessionTitle([row], id, {}, state)
+          if (!row || row.sessionId !== id || row.isSidechain || row.agentId || row.agent_id) continue
+          if (row.type === 'custom-title') state.custom = text(row.customTitle)?.trim() ?? state.custom
+          if (row.type === 'ai-title') state.ai = text(row.aiTitle)?.trim() ?? state.ai
         } catch {}
       }
     }
+    state.head = fingerprint()
     return { bytes: state.offset - start, complete: state.offset === stat.size }
   } catch {
     return undefined
@@ -93,7 +103,7 @@ export function applyClaudeTitles(db: SqliteDatabase, data: ParsedSessionData) {
     const id = row.session_id
     const current = id === data.sessionId
     if (!current && remaining <= 0) continue
-    const state = cursor(row.cursor)
+    const state = titleCursor(row.cursor)
     const scan = scanTitles(id, current ? data.transcriptPath : row.transcript_path, state,
       current ? Infinity : remaining)
     if (!current) remaining -= scan?.bytes ?? 0

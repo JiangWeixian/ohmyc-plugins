@@ -1362,6 +1362,7 @@ import os7 from "node:os";
 import path13 from "node:path";
 
 // src/agents/claude/archive.ts
+import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
 import { basename, isAbsolute } from "node:path";
 
@@ -1405,72 +1406,44 @@ function userNames() {
   return names2;
 }
 
-// src/shared/assistant/wire.ts
-import { createConnection } from "node:net";
-import { homedir as homedir2 } from "node:os";
-import path3 from "node:path";
-function assistantSocketPath(home = process.env.OHMYC_HOME) {
-  return path3.join(home || path3.join(homedir2(), ".config", "ohmyc"), "assistant-events.sock");
-}
-function encodeAssistantFrame(event) {
-  return JSON.stringify({ ...event, v: 1 }) + "\n";
-}
-function sendAssistantEvents(socketPath, events, timeoutMs) {
-  const lines = events.map(encodeAssistantFrame).join("");
-  return new Promise((resolve) => {
-    const socket = createConnection(socketPath);
-    const timeout = setTimeout(() => socket.destroy(), timeoutMs);
-    socket.once("connect", () => socket.end(lines));
-    socket.once("error", () => socket.destroy());
-    socket.once("close", () => {
-      clearTimeout(timeout);
-      resolve();
-    });
-  });
-}
-
-// src/agents/claude/transcript.ts
-var TAIL_BYTES = 8 * 1024 * 1024;
-function mainRow(row, sessionId) {
-  return row.sessionId === sessionId && !row.isSidechain;
-}
-function sessionTitle(rows, sessionId, host, known = {}) {
-  for (const row of rows) {
-    if (!mainRow(row, sessionId) || row.agentId || row.agent_id) continue;
-    if (row.type === "custom-title") known.custom = text(row.customTitle)?.trim() ?? known.custom;
-    if (row.type === "ai-title") known.ai = text(row.aiTitle)?.trim() ?? known.ai;
-  }
-  const name = text(host.name)?.trim();
-  if (host.nameSource === "user" && name) known.custom = name;
-  return known.custom ?? known.ai ?? name;
-}
-
 // src/agents/claude/archive.ts
 var BLOCK = 1024 * 1024;
 var HISTORY_BUDGET = 16 * BLOCK;
-function cursor(raw) {
+function titleCursor(raw = null) {
   if (raw) {
     try {
       const value = JSON.parse(raw);
       if (Number.isSafeInteger(value?.offset) && value.offset >= 0) {
-        return { offset: value.offset, ino: value.ino, mtime: value.mtime, custom: text(value.custom), ai: text(value.ai) };
+        return {
+          offset: value.offset,
+          ino: value.ino,
+          mtime: value.mtime,
+          head: text(value.head),
+          custom: text(value.custom),
+          ai: text(value.ai)
+        };
       }
     } catch {
     }
   }
   return { offset: 0 };
 }
-function scanTitles(id, file, state, budget) {
+function scanTitles(id, file, state, budget = Infinity) {
   if (!file || !isAbsolute(file) || basename(file) !== id + ".jsonl") return;
   let fd;
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat4 = fstatSync(fd);
     if (!stat4.isFile()) return;
-    if (state.ino !== stat4.ino || stat4.size < state.offset || stat4.size === state.offset && stat4.mtimeMs !== state.mtime) state.offset = 0;
+    if (state.head && state.ino === stat4.ino && state.offset === stat4.size && state.mtime === stat4.mtimeMs) {
+      return { bytes: 0, complete: true };
+    }
+    const head = Buffer.allocUnsafe(Math.min(4096, stat4.size));
+    if (readSync(fd, head, 0, head.length, 0) !== head.length) return;
+    const fingerprint = () => createHash("sha256").update(head.subarray(0, state.offset)).digest("hex");
+    if (state.ino !== stat4.ino || stat4.size <= state.offset || state.head !== fingerprint()) state.offset = 0;
     state.ino = stat4.ino;
     state.mtime = stat4.mtimeMs;
-    if (state.offset === stat4.size) return { bytes: 0, complete: true };
     const start = state.offset;
     const buffer = Buffer.allocUnsafe(Math.min(BLOCK, stat4.size - start + 1));
     while (state.offset < stat4.size && state.offset - start < budget) {
@@ -1491,11 +1464,14 @@ function scanTitles(id, file, state, budget) {
         if (!line.includes('-title"')) continue;
         try {
           const row = object2(JSON.parse(line));
-          if (row) sessionTitle([row], id, {}, state);
+          if (!row || row.sessionId !== id || row.isSidechain || row.agentId || row.agent_id) continue;
+          if (row.type === "custom-title") state.custom = text(row.customTitle)?.trim() ?? state.custom;
+          if (row.type === "ai-title") state.ai = text(row.aiTitle)?.trim() ?? state.ai;
         } catch {
         }
       }
     }
+    state.head = fingerprint();
     return { bytes: state.offset - start, complete: state.offset === stat4.size };
   } catch {
     return void 0;
@@ -1521,7 +1497,7 @@ function applyClaudeTitles(db, data) {
     const id = row.session_id;
     const current = id === data.sessionId;
     if (!current && remaining <= 0) continue;
-    const state = cursor(row.cursor);
+    const state = titleCursor(row.cursor);
     const scan = scanTitles(
       id,
       current ? data.transcriptPath : row.transcript_path,
@@ -1591,11 +1567,11 @@ function addCodexReadSkills(data) {
 
 // src/agents/codex/threads.ts
 import { readdirSync as readdirSync2 } from "node:fs";
-import { homedir as homedir3 } from "node:os";
+import { homedir as homedir2 } from "node:os";
 import { join as join2 } from "node:path";
 async function readCodexThreads(read) {
   try {
-    const codexHome = process.env.CODEX_HOME || join2(process.env.HOME || homedir3(), ".codex");
+    const codexHome = process.env.CODEX_HOME || join2(process.env.HOME || homedir2(), ".codex");
     const versions = readdirSync2(codexHome).map((name) => /^state_(\d+)\.sqlite$/.exec(name)).filter((match) => match !== null).sort((a, b) => Number(a[1]) - Number(b[1]));
     const latest = versions.at(-1);
     if (!latest) return;
@@ -1650,13 +1626,13 @@ async function applyCodexNames(db, data) {
 }
 
 // src/shared/collectors/skill.ts
-import path4 from "node:path";
+import path3 from "node:path";
 function skillFromReadPaths(input, output, cwd) {
-  if (typeof input !== "string" || !input.trim() || typeof output !== "string" || !path4.isAbsolute(output)) return void 0;
-  if (!path4.isAbsolute(input) && (!cwd || !path4.isAbsolute(cwd))) return void 0;
-  const requested = path4.resolve(cwd ?? "/", input);
-  if (requested !== path4.normalize(output) || path4.basename(requested) !== "SKILL.md") return void 0;
-  const skill = path4.basename(path4.dirname(requested));
+  if (typeof input !== "string" || !input.trim() || typeof output !== "string" || !path3.isAbsolute(output)) return void 0;
+  if (!path3.isAbsolute(input) && (!cwd || !path3.isAbsolute(cwd))) return void 0;
+  const requested = path3.resolve(cwd ?? "/", input);
+  if (requested !== path3.normalize(output) || path3.basename(requested) !== "SKILL.md") return void 0;
+  const skill = path3.basename(path3.dirname(requested));
   return skill || void 0;
 }
 
@@ -1679,10 +1655,10 @@ function cursorReadSkill(name, input, output, succeeded, cwd) {
 }
 
 // src/agents/cursor/hooks.ts
-import path5 from "node:path";
+import path4 from "node:path";
 
 // src/shared/collectors/identity.ts
-import { createHash } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 function hasText(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -1698,7 +1674,7 @@ function eventKey(event) {
     );
     return value;
   };
-  return createHash("sha256").update(JSON.stringify(canonical(event))).digest("hex");
+  return createHash2("sha256").update(JSON.stringify(canonical(event))).digest("hex");
 }
 function createEvent(semantic, observedAt, identity) {
   return { ...semantic, eventId: eventKey(identity ? { ...semantic, ...identity } : semantic), observedAt };
@@ -1738,8 +1714,8 @@ function project(payload) {
   const roots = strings(payload.workspace_roots);
   if (!cwd) return roots[0];
   const containing = roots.filter((root) => {
-    const relative = path5.relative(root, cwd);
-    return relative === "" || !relative.startsWith("..") && !path5.isAbsolute(relative);
+    const relative = path4.relative(root, cwd);
+    return relative === "" || !relative.startsWith("..") && !path4.isAbsolute(relative);
   });
   if (containing.length === 1) return containing[0];
   return cwd;
@@ -1815,7 +1791,7 @@ function parseCursorHook(input, observedAt) {
 
 // src/agents/cursor/titles.ts
 import { lstatSync, readdirSync as readdirSync3, readFileSync as readFileSync4 } from "node:fs";
-import { homedir as homedir4 } from "node:os";
+import { homedir as homedir3 } from "node:os";
 import { join as join3 } from "node:path";
 function directories(root) {
   try {
@@ -1825,7 +1801,7 @@ function directories(root) {
   }
 }
 var cursorTitles = (sessions) => {
-  const root = join3(homedir4(), ".cursor", "chats");
+  const root = join3(homedir3(), ".cursor", "chats");
   const paths = /* @__PURE__ */ new Map();
   for (const bucket of directories(root)) {
     const path14 = join3(root, bucket.name);
@@ -1850,7 +1826,7 @@ var cursorTitles = (sessions) => {
 };
 
 // src/agents/cursor/transcript.ts
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash3 } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 function contentText(content) {
   if (typeof content === "string") return content;
@@ -1954,7 +1930,7 @@ async function readTranscript(transcriptPath) {
   return { turns, complete, fileSize: info.size };
 }
 function turnId(prompt, ordinal) {
-  const hash = createHash2("sha256").update(prompt).digest("hex");
+  const hash = createHash3("sha256").update(prompt).digest("hex");
   return `transcript:${hash}:${ordinal}`;
 }
 async function hydrateCursor(events) {
@@ -2180,7 +2156,7 @@ function parseGrokHook(input, observedAt) {
 import { lstatSync as lstatSync2, readdirSync as readdirSync4, readFileSync as readFileSync5, realpathSync } from "node:fs";
 import { readdir, readFile as readFile2, stat as stat2 } from "node:fs/promises";
 import os3 from "node:os";
-import path6 from "node:path";
+import path5 from "node:path";
 function nonnegativeInteger(value) {
   return typeof value === "number" && Number.isFinite(value) && Number.isInteger(value) && value >= 0;
 }
@@ -2242,7 +2218,7 @@ function parseSummary(file, expectedId) {
     model: text(payload?.current_model_id),
     updatedAt: timestamp(payload?.updated_at),
     kind: text(payload?.session_kind) ?? "",
-    directory: path6.dirname(file.path),
+    directory: path5.dirname(file.path),
     fileSize: file.size,
     mtimeMs: file.mtimeMs,
     parentId: text(payload?.parent_session_id)
@@ -2250,17 +2226,17 @@ function parseSummary(file, expectedId) {
 }
 function grokTitles(sessions) {
   const titles = /* @__PURE__ */ new Map();
-  const home = process.env.GROK_HOME ?? path6.join(os3.homedir(), ".grok");
+  const home = process.env.GROK_HOME ?? path5.join(os3.homedir(), ".grok");
   let root;
   try {
-    root = path6.join(realpathSync(home), "sessions");
+    root = path5.join(realpathSync(home), "sessions");
     if (!lstatSync2(root).isDirectory()) return titles;
   } catch {
     return titles;
   }
   const directories2 = /* @__PURE__ */ new Map();
   for (const [id, transcript] of sessions) {
-    if (path6.isAbsolute(transcript)) directories2.set(id, path6.dirname(transcript));
+    if (path5.isAbsolute(transcript)) directories2.set(id, path5.dirname(transcript));
   }
   if (directories2.size !== sessions.size) {
     const register = (name, directory) => {
@@ -2275,21 +2251,21 @@ function grokTitles(sessions) {
     }
     for (const project2 of projects) {
       if (!project2.isDirectory()) continue;
-      const directory = path6.join(root, project2.name);
+      const directory = path5.join(root, project2.name);
       register(project2.name, directory);
       try {
-        for (const name of readdirSync4(directory)) register(name, path6.join(directory, name));
+        for (const name of readdirSync4(directory)) register(name, path5.join(directory, name));
       } catch {
         continue;
       }
     }
   }
   for (const [id, directory] of directories2) {
-    if (!directory || path6.basename(directory) !== id) continue;
+    if (!directory || path5.basename(directory) !== id) continue;
     try {
       const actual = realpathSync(directory);
-      if (!actual.startsWith(root + path6.sep) || path6.basename(actual) !== id) continue;
-      const file = path6.join(actual, "summary.json");
+      if (!actual.startsWith(root + path5.sep) || path5.basename(actual) !== id) continue;
+      const file = path5.join(actual, "summary.json");
       if (!lstatSync2(file).isFile()) continue;
       const summary = parseSummaryPayload(readFileSync5(file, "utf8"), id);
       const title = text(summary?.generated_title)?.trim();
@@ -2310,7 +2286,7 @@ async function directoriesNamed(root, expectedId) {
   }
   for (const project2 of projects) {
     if (!project2.isDirectory()) continue;
-    const projectPath = path6.join(root, project2.name);
+    const projectPath = path5.join(root, project2.name);
     if (project2.name === expectedId) found.push(projectPath);
     let sessions;
     try {
@@ -2320,7 +2296,7 @@ async function directoriesNamed(root, expectedId) {
     }
     for (const session of sessions) {
       if (session.isDirectory() && session.name === expectedId) {
-        found.push(path6.join(projectPath, session.name));
+        found.push(path5.join(projectPath, session.name));
       }
     }
   }
@@ -2329,11 +2305,11 @@ async function directoriesNamed(root, expectedId) {
 async function locateSummary(events, grokHome, expectedId) {
   const candidates = [];
   for (const transcriptPath of events.map((item) => item.transcriptPath)) {
-    if (transcriptPath) candidates.push(path6.dirname(transcriptPath));
+    if (transcriptPath) candidates.push(path5.dirname(transcriptPath));
   }
-  candidates.push(...await directoriesNamed(path6.join(grokHome, "sessions"), expectedId));
+  candidates.push(...await directoriesNamed(path5.join(grokHome, "sessions"), expectedId));
   for (const directory of [...new Set(candidates)]) {
-    const file = await stableRead(path6.join(directory, "summary.json"));
+    const file = await stableRead(path5.join(directory, "summary.json"));
     if (!file) continue;
     const summary = parseSummary(file, expectedId);
     if (summary) return summary;
@@ -2341,7 +2317,7 @@ async function locateSummary(events, grokHome, expectedId) {
   return null;
 }
 async function readUsage(summary) {
-  const file = await stableRead(path6.join(summary.directory, "usage.json"));
+  const file = await stableRead(path5.join(summary.directory, "usage.json"));
   if (!file) return null;
   let payload;
   try {
@@ -2351,7 +2327,7 @@ async function readUsage(summary) {
   }
   const usage = parseGrokUsage(payload, summary.id);
   if (!usage) return null;
-  const summaryAfter = await stat2(path6.join(summary.directory, "summary.json")).catch(() => null);
+  const summaryAfter = await stat2(path5.join(summary.directory, "summary.json")).catch(() => null);
   if (!summaryAfter || summaryAfter.size !== summary.fileSize || summaryAfter.mtimeMs !== summary.mtimeMs) return null;
   return {
     usage,
@@ -2364,10 +2340,10 @@ function isSubagentKind(kind) {
 }
 async function findParent(child, grokHome) {
   if (child.kind !== "" && !isSubagentKind(child.kind)) return null;
-  const sessionsRoot = path6.join(grokHome, "sessions");
+  const sessionsRoot = path5.join(grokHome, "sessions");
   if (child.parentId) {
     for (const directory of await directoriesNamed(sessionsRoot, child.parentId)) {
-      const summaryFile = await stableRead(path6.join(directory, "summary.json"));
+      const summaryFile = await stableRead(path5.join(directory, "summary.json"));
       if (!summaryFile) continue;
       const parent = parseSummary(summaryFile, child.parentId);
       if (parent) return parent;
@@ -2381,7 +2357,7 @@ async function findParent(child, grokHome) {
   }
   for (const project2 of projects) {
     if (!project2.isDirectory()) continue;
-    const projectPath = path6.join(sessionsRoot, project2.name);
+    const projectPath = path5.join(sessionsRoot, project2.name);
     let parents;
     try {
       parents = await readdir(projectPath, { withFileTypes: true });
@@ -2390,8 +2366,8 @@ async function findParent(child, grokHome) {
     }
     for (const parent of parents) {
       if (!parent.isDirectory()) continue;
-      const parentDirectory = path6.join(projectPath, parent.name);
-      const metaFile = await stableRead(path6.join(
+      const parentDirectory = path5.join(projectPath, parent.name);
+      const metaFile = await stableRead(path5.join(
         parentDirectory,
         "subagents",
         child.id,
@@ -2406,7 +2382,7 @@ async function findParent(child, grokHome) {
       }
       const parentId = text(meta?.parent_session_id);
       if (!parentId || text(meta?.child_session_id) !== child.id || text(meta?.subagent_id) !== child.id) continue;
-      const summaryFile = await stableRead(path6.join(parentDirectory, "summary.json"));
+      const summaryFile = await stableRead(path5.join(parentDirectory, "summary.json"));
       if (!summaryFile) continue;
       const parentSummary = parseSummary(summaryFile, parentId);
       if (parentSummary && parentSummary.directory === parentDirectory) return parentSummary;
@@ -2423,7 +2399,7 @@ function metadataEvent(summary, usage, exemplar) {
     project: summary.project,
     title: summary.title,
     model: summary.model,
-    transcriptPath: path6.join(summary.directory, "chat_history.jsonl"),
+    transcriptPath: path5.join(summary.directory, "chat_history.jsonl"),
     fileSize: summary.fileSize + (usage?.fileSize ?? 0),
     sourceAt: usage?.sourceAt ?? summary.updatedAt,
     usage: usage?.usage
@@ -2436,7 +2412,7 @@ function uniqueRequests(events) {
   }
   return [...requests.values()];
 }
-async function hydrateGrok(events, grokHome = process.env.GROK_HOME ?? path6.join(os3.homedir(), ".grok")) {
+async function hydrateGrok(events, grokHome = process.env.GROK_HOME ?? path5.join(os3.homedir(), ".grok")) {
   const grokEvents = events.filter((item) => item.agent === "grok");
   if (grokEvents.length === 0) return [];
   if (new Set(grokEvents.map((item) => item.nativeSessionId)).size > 1) {
@@ -2468,7 +2444,7 @@ async function hydrateGrok(events, grokHome = process.env.GROK_HOME ?? path6.joi
   const usage = await readUsage(summary);
   const output = [metadataEvent(summary, usage, exemplar)];
   if (grokEvents.some((item) => item.prompt?.trimStart().startsWith("/"))) {
-    const history = await stableRead(path6.join(summary.directory, "chat_history.jsonl"));
+    const history = await stableRead(path5.join(summary.directory, "chat_history.jsonl"));
     const skills = grokAttachedSkills(history?.raw ?? "");
     if (skills.length) output.push(createEvent({
       version: 1,
@@ -2485,7 +2461,7 @@ async function hydrateGrok(events, grokHome = process.env.GROK_HOME ?? path6.joi
       project: summary.project,
       model: summary.model,
       title: summary.title,
-      transcriptPath: path6.join(summary.directory, "chat_history.jsonl"),
+      transcriptPath: path5.join(summary.directory, "chat_history.jsonl"),
       rootSession: true,
       unresolvedParent: false,
       needsHydration: false,
@@ -2561,7 +2537,7 @@ async function parseZcodeHook(input, observedAt) {
 }
 
 // src/agents/zcode/titles.ts
-import { homedir as homedir5 } from "node:os";
+import { homedir as homedir4 } from "node:os";
 import { join as join4 } from "node:path";
 
 // src/shared/collectors/titles.ts
@@ -2629,13 +2605,13 @@ function applyCollectorTitles(db, data, read, refresh, hookTitle) {
 // src/agents/zcode/titles.ts
 var zcodeTitles = (sessions) => sqliteTitles(
   sessions,
-  join4(homedir5(), ".zcode", "cli", "db", "db.sqlite"),
+  join4(homedir4(), ".zcode", "cli", "db", "db.sqlite"),
   `SELECT title FROM session
    WHERE id = ? AND parent_id IS NULL AND title_source IN ('generated', 'custom')`
 );
 
 // src/agents/kimi/hooks.ts
-import path7 from "node:path";
+import path6 from "node:path";
 function turnId2(value) {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? String(value) : void 0;
 }
@@ -2648,8 +2624,8 @@ function kimiSkill(name, input, succeeded, cwd) {
   const args = object2(input);
   if (name === "Skill") return text(args?.skill);
   const requested = text(args?.path);
-  if (name !== "Read" || !requested || !path7.isAbsolute(requested) && !cwd) return void 0;
-  return skillFromReadPaths(requested, path7.resolve(cwd ?? "/", requested), cwd);
+  if (name !== "Read" || !requested || !path6.isAbsolute(requested) && !cwd) return void 0;
+  return skillFromReadPaths(requested, path6.resolve(cwd ?? "/", requested), cwd);
 }
 function parseKimiHook(input, observedAt) {
   const data = object2(input);
@@ -2683,7 +2659,7 @@ function parseKimiHook(input, observedAt) {
 import { lstatSync as lstatSync3, readFileSync as readFileSync6, realpathSync as realpathSync2 } from "node:fs";
 import { readFile as readFile4, realpath, stat as stat3 } from "node:fs/promises";
 import os4 from "node:os";
-import path8 from "node:path";
+import path7 from "node:path";
 function time(value) {
   if (typeof value === "number" && Number.isFinite(value) && value >= 0) return value;
   if (typeof value !== "string") return void 0;
@@ -2782,8 +2758,8 @@ async function stableRead2(file) {
   }
 }
 function inside(root, candidate) {
-  const relative = path8.relative(root, candidate);
-  return relative !== "" && relative !== ".." && !relative.startsWith(`..${path8.sep}`) && !path8.isAbsolute(relative);
+  const relative = path7.relative(root, candidate);
+  return relative !== "" && relative !== ".." && !relative.startsWith(`..${path7.sep}`) && !path7.isAbsolute(relative);
 }
 function sessionIndex(raw) {
   const entries = /* @__PURE__ */ new Map();
@@ -2797,16 +2773,16 @@ function sessionIndex(raw) {
   }
   return entries;
 }
-function sessionTitle2(state) {
+function sessionTitle(state) {
   return state.titleKind === "replaceable" ? null : text(state.title)?.trim();
 }
 function kimiTitles(sessions) {
   const titles = /* @__PURE__ */ new Map();
-  const home = process.env.KIMI_CODE_HOME ?? path8.join(os4.homedir(), ".kimi-code");
+  const home = process.env.KIMI_CODE_HOME ?? path7.join(os4.homedir(), ".kimi-code");
   let root, entries;
   try {
-    root = path8.join(realpathSync2(home), "sessions");
-    const index = path8.join(home, "session_index.jsonl");
+    root = path7.join(realpathSync2(home), "sessions");
+    const index = path7.join(home, "session_index.jsonl");
     if (!lstatSync3(index).isFile()) return titles;
     entries = sessionIndex(readFileSync6(index, "utf8"));
   } catch {
@@ -2814,15 +2790,15 @@ function kimiTitles(sessions) {
   }
   for (const id of sessions.keys()) {
     const directory = text(entries.get(id)?.sessionDir);
-    if (!directory || !path8.isAbsolute(directory) || path8.basename(directory) !== id) continue;
+    if (!directory || !path7.isAbsolute(directory) || path7.basename(directory) !== id) continue;
     try {
       const actual = realpathSync2(directory);
-      if (!inside(root, actual) || path8.basename(actual) !== id) continue;
-      const file = path8.join(actual, "state.json");
+      if (!inside(root, actual) || path7.basename(actual) !== id) continue;
+      const file = path7.join(actual, "state.json");
       if (!lstatSync3(file).isFile()) continue;
       const state = object2(JSON.parse(readFileSync6(file, "utf8")));
       if (state?.id !== id) continue;
-      const title = sessionTitle2(state);
+      const title = sessionTitle(state);
       if (title !== void 0) titles.set(id, title);
     } catch {
       continue;
@@ -2830,19 +2806,19 @@ function kimiTitles(sessions) {
   }
   return titles;
 }
-async function hydrateKimi(events, home = process.env.KIMI_CODE_HOME ?? path8.join(os4.homedir(), ".kimi-code")) {
+async function hydrateKimi(events, home = process.env.KIMI_CODE_HOME ?? path7.join(os4.homedir(), ".kimi-code")) {
   const id = events[0]?.nativeSessionId;
   if (!id || !events.some((event) => event.needsHydration)) return [];
-  const index = await stableRead2(path8.join(home, "session_index.jsonl"));
+  const index = await stableRead2(path7.join(home, "session_index.jsonl"));
   if (!index) return [];
   const entry = sessionIndex(index.raw).get(id);
   const directory = text(entry?.sessionDir);
-  if (!directory || !path8.isAbsolute(directory) || path8.basename(directory) !== id) return [];
-  const sessionsRoot = await realpath(path8.join(home, "sessions")).catch(() => "");
+  if (!directory || !path7.isAbsolute(directory) || path7.basename(directory) !== id) return [];
+  const sessionsRoot = await realpath(path7.join(home, "sessions")).catch(() => "");
   const actualDirectory = await realpath(directory).catch(() => "");
   if (!sessionsRoot || !actualDirectory || !inside(sessionsRoot, actualDirectory)) return [];
-  const wirePath = path8.join(actualDirectory, "agents/main/wire.jsonl");
-  const statePath = path8.join(actualDirectory, "state.json");
+  const wirePath = path7.join(actualDirectory, "agents/main/wire.jsonl");
+  const statePath = path7.join(actualDirectory, "state.json");
   const actualWire = await realpath(wirePath).catch(() => "");
   const actualState = await realpath(statePath).catch(() => "");
   if (!inside(actualDirectory, actualWire) || !inside(actualDirectory, actualState)) return [];
@@ -2873,7 +2849,7 @@ async function hydrateKimi(events, home = process.env.KIMI_CODE_HOME ?? path8.jo
     return kimiEvent(id, observedAt, {
       ...facts,
       sourceAt: Math.max(event.sourceAt ?? 0, wire.mtimeMs),
-      title: sessionTitle2(metadata) ?? void 0,
+      title: sessionTitle(metadata) ?? void 0,
       transcriptPath: actualWire,
       fileSize: wire.size,
       usage: event.usage ? { ...event.usage, status: hasChildren && event.usage.status === "complete" ? "partial" : event.usage.status } : void 0
@@ -2895,13 +2871,37 @@ import path11 from "node:path";
 import { setTimeout as delay2 } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
+// src/shared/assistant/wire.ts
+import { createConnection } from "node:net";
+import { homedir as homedir5 } from "node:os";
+import path8 from "node:path";
+function assistantSocketPath(home = process.env.OHMYC_HOME) {
+  return path8.join(home || path8.join(homedir5(), ".config", "ohmyc"), "assistant-events.sock");
+}
+function encodeAssistantFrame(event) {
+  return JSON.stringify({ ...event, v: 1 }) + "\n";
+}
+function sendAssistantEvents(socketPath, events, timeoutMs) {
+  const lines = events.map(encodeAssistantFrame).join("");
+  return new Promise((resolve) => {
+    const socket = createConnection(socketPath);
+    const timeout = setTimeout(() => socket.destroy(), timeoutMs);
+    socket.once("connect", () => socket.end(lines));
+    socket.once("error", () => socket.destroy());
+    socket.once("close", () => {
+      clearTimeout(timeout);
+      resolve();
+    });
+  });
+}
+
 // src/shared/collectors/lock.ts
-import { createHash as createHash3, randomUUID } from "node:crypto";
+import { createHash as createHash4, randomUUID } from "node:crypto";
 import { link, mkdir, readFile as readFile5, unlink, writeFile } from "node:fs/promises";
 import path9 from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 function lockPath(home, key) {
-  return path9.join(home, "collectors", createHash3("sha256").update(key).digest("hex"), "lock");
+  return path9.join(home, "collectors", createHash4("sha256").update(key).digest("hex"), "lock");
 }
 async function readLock(filePath) {
   let raw;
@@ -3314,7 +3314,7 @@ var antigravityTitles = (sessions) => sqliteTitles(
 );
 
 // src/shared/collectors/journal.ts
-import { createHash as createHash4, randomUUID as randomUUID3 } from "node:crypto";
+import { createHash as createHash5, randomUUID as randomUUID3 } from "node:crypto";
 import { link as link2, mkdir as mkdir3, open as open2, readdir as readdir3, readFile as readFile8, rename as rename2, unlink as unlink3 } from "node:fs/promises";
 import path12 from "node:path";
 
@@ -3500,7 +3500,7 @@ function toSnapshot(state) {
 
 // src/shared/collectors/journal.ts
 function legacyDirectory(home, key) {
-  return path12.join(home, "collectors", createHash4("sha256").update(key).digest("hex"));
+  return path12.join(home, "collectors", createHash5("sha256").update(key).digest("hex"));
 }
 function collectorDirectory(home, key) {
   const host = hostOf(key);
