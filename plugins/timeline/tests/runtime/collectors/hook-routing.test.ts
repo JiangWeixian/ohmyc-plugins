@@ -88,8 +88,12 @@ describe('shared hook routing', () => {
     const usage = { input_tokens: 12, output_tokens: 5 }
     const records = codex ? [
       { type: 'session_meta', payload: { id, cwd: '/tmp/repo' } },
+      { type: 'turn_context', payload: { cwd: '/tmp/work' } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ text: '' }] } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ text: '<skill><name>demo</name>\n</skill>\n' }] } },
       { type: 'response_item', payload: { type: 'message', role: 'user', content: 'First' } },
-      { type: 'response_item', payload: { type: 'message', role: 'user', content: '<skill><name>demo</name></skill>' } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ text: '<skills_instructions>demo</skills_instructions>' }] } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ text: 'a second prompt\n' }] } },
       { type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: usage } } },
     ] : [
       { type: 'user', message: { role: 'user', content: 'First' } },
@@ -120,12 +124,19 @@ describe('shared hook routing', () => {
       env, input, encoding: 'utf8',
     })).toBe('legacy\n')
     expect(existsSync(path.join(root, 'timeline.db'))).toBe(false)
+    if (!codex) {
+      const jq = path.join(root, 'jq')
+      writeFileSync(jq, '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+      stop({ PATH: root + path.delimiter + process.env.PATH })
+      expect(readFileSync(log, 'utf8')).toContain('claude/ingest.sh')
+      rmSync(log)
+    }
     expect(stop()).toBe('')
     expect(existsSync(log)).toBe(false)
     const db = new DatabaseSync(path.join(root, 'timeline.db'), { readOnly: true })
     try {
       expect(db.prepare('SELECT * FROM sessions').get()).toMatchObject({
-        session_id: id, agent_name: agent, summary: codex ? 'First' : 'Manual', turns: 1,
+        session_id: id, agent_name: agent, summary: codex ? 'First' : 'Manual', turns: codex ? 3 : 1,
         started_at: Date.parse(at) - (codex ? 0 : 987), tokens_input: 12, tokens_output: 5,
       })
       expect(db.prepare('SELECT skill_name FROM session_skills').get()?.skill_name).toBe('demo')
@@ -139,6 +150,30 @@ describe('shared hook routing', () => {
     writeFileSync(transcript, JSON.stringify(unusual) + '\n' + readFileSync(transcript, 'utf8'))
     stop()
     expect(existsSync(log)).toBe(true)
+  })
+
+  it('keeps the last Codex turn project when a session header follows it', () => {
+    const root = fixture()
+    for (const name of ['shared/transcript.sh', 'codex/ingest.sh']) {
+      copyFileSync(path.join(PLUGIN_ROOT, 'hooks', name), path.join(root, 'hooks', name))
+    }
+    const session = '018bcfe5-6800-7000-8000-000000000001'
+    const file = path.join(root, 'rollout-' + session + '.jsonl')
+    writeFileSync(file, [
+      { type: 'turn_context', payload: { cwd: '/work' } },
+      { type: 'system', content: 'x'.repeat(8 * 1024 * 1024) },
+      { type: 'session_meta', payload: { id: session, cwd: '/other' } },
+    ].map(row => JSON.stringify({ timestamp: '2026-06-13T01:00:03.987Z', ...row })).join('\n'))
+    execFileSync('/bin/sh', [path.join(root, 'hooks/shared/ingest-stop.sh')], {
+      env: { PATH: process.env.PATH, HOME: root, OHMYC_HOME: root, PLUGIN_ROOT: root },
+      input: JSON.stringify({ hook_event_name: 'Stop', session_id: session, transcript_path: file }),
+    })
+    const db = new DatabaseSync(path.join(root, 'timeline.db'), { readOnly: true })
+    try {
+      expect(db.prepare('SELECT project FROM sessions').get()?.project).toBe('/work')
+    } finally {
+      db.close()
+    }
   })
 
   it('keeps the original Claude and Codex script paths usable', () => {

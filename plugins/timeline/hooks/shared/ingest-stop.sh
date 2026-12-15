@@ -7,7 +7,7 @@ cat > "$TMP_FILE" || exit 0
 HOST=legacy
 if command -v node >/dev/null 2>&1; then
   MODE=--detect-host
-  if command -v jq >/dev/null 2>&1; then MODE=--stop; fi
+  if jq -n empty >/dev/null 2>&1; then MODE=--stop; fi
   HOST=$(node --no-warnings "$SCRIPT_DIR/../../dist/ingest.mjs" "$MODE" < "$TMP_FILE" 2>/dev/null) || HOST=legacy
 fi
 

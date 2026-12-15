@@ -12,7 +12,7 @@ import path from 'node:path'
 
 import type { ParsedSessionData } from '@ohmyc/timeline/schema'
 import { applyClaudeTitles } from './agents/claude/archive'
-import { collectCodexReadSkills, needsCodexJq } from './agents/codex/skill'
+import { codexJqGuard, collectCodexReadSkills } from './agents/codex/skill'
 import { applyCodexNames } from './agents/codex/threads'
 import { parseCursorHook } from './agents/cursor/hooks'
 import { cursorTitles } from './agents/cursor/titles'
@@ -116,11 +116,12 @@ async function archiveLargeStop(input: unknown) {
 function readSession(sessionId: string, transcriptPath: string, agentName: string,
   options: { raw?: ParsedSessionData; preserveJq?: boolean } = {}) {
   const skills = new Set<string>()
+  const needsCodexJq = options.preserveJq && codexJqGuard()
   let requiresJq = false
   const parsed = parseTranscript(sessionId, transcriptPath, {
     agentName,
     onCodexRecord(row) {
-      if (options.preserveJq) requiresJq ||= needsCodexJq(row)
+      if (needsCodexJq) requiresJq ||= needsCodexJq(row)
       collectCodexReadSkills(row, skills)
     },
   })

@@ -1,21 +1,31 @@
 import { object } from '../../shared/payload'
 
-export function needsCodexJq(row: unknown) {
-  const record = object(row)
-  if (record?.type !== 'response_item') return false
-  const payload = object(record.payload)
-  if (payload?.type !== 'message' || payload.role !== 'user') return false
-  let content = payload.content
-  if (Array.isArray(content)) {
-    const parts = content.map(part => object(part)?.text).filter(text => typeof text === 'string')
-    const joined = parts.join('\n')
-    if (joined !== joined.trim() || parts.includes('')) return true
-    content = joined
+export function codexJqGuard() {
+  let turnCwd: string | undefined
+  let firstPrompt = true
+  return (value: unknown) => {
+    const row = object(value)
+    const payload = object(row?.payload)
+    if (row?.type === 'turn_context' && typeof payload?.cwd === 'string') turnCwd = payload.cwd
+    if (row?.type === 'session_meta') {
+      return turnCwd !== undefined && typeof payload?.cwd === 'string' && payload.cwd !== turnCwd
+    }
+    if (row?.type !== 'response_item' || payload?.type !== 'message' || payload.role !== 'user') return false
+    const parts = Array.isArray(payload.content)
+      ? payload.content.map(part => object(part)?.text).filter(text => typeof text === 'string')
+      : undefined
+    const content = parts ? parts.join('\n') : payload.content
+    if (typeof content !== 'string' || !content) return false
+    const trimmed = content.trim()
+    if (/<skill\b/.test(content)) {
+      return !trimmed.startsWith('<skill>') || !trimmed.endsWith('</skill>')
+        || /<skill\b/.test(trimmed.slice(7)) || !/<name>[^<]+<\/name>/.test(trimmed)
+        || /<name>\s|\s<\/name>/.test(trimmed)
+    }
+    if (parts && (!trimmed || (firstPrompt && (content !== trimmed || parts.includes(''))))) return true
+    firstPrompt = false
+    return false
   }
-  if (typeof content !== 'string' || !content.includes('<skill')) return false
-  const trimmed = content.trim()
-  return !trimmed.startsWith('<skill>') || !trimmed.endsWith('</skill>') || trimmed.includes('<skill', 1)
-    || /<name>\s|\s<\/name>/.test(trimmed)
 }
 
 export function collectCodexReadSkills(value: unknown, skills: Set<string>) {
