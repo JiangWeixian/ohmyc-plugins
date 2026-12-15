@@ -1,3 +1,4 @@
+import { type Dirent, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs'
 import { readdir, readFile, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -72,10 +73,10 @@ async function stableRead(filePath: string): Promise<StableFile | null> {
   }
 }
 
-function parseSummary(file: StableFile, expectedId: string): Summary | null {
+function parseSummaryPayload(raw: string, expectedId: string) {
   let payload: Payload | undefined
   try {
-    payload = object(JSON.parse(file.raw))
+    payload = object(JSON.parse(raw))
   } catch {
     return null
   }
@@ -85,9 +86,15 @@ function parseSummary(file: StableFile, expectedId: string): Summary | null {
     console.warn('[timeline] unsupported Grok chat format')
     return null
   }
+  return payload
+}
+
+function parseSummary(file: StableFile, expectedId: string): Summary | null {
+  const payload = parseSummaryPayload(file.raw, expectedId)
+  if (!payload) return null
   return {
     id: expectedId,
-    project: text(info?.cwd),
+    project: text(object(payload.info)?.cwd),
     title: text(payload?.generated_title) ?? text(payload?.session_summary),
     model: text(payload?.current_model_id),
     updatedAt: timestamp(payload?.updated_at),
@@ -97,6 +104,56 @@ function parseSummary(file: StableFile, expectedId: string): Summary | null {
     mtimeMs: file.mtimeMs,
     parentId: text(payload?.parent_session_id),
   }
+}
+
+export function grokTitles(sessions: ReadonlyMap<string, string>) {
+  const titles = new Map<string, string>()
+  const home = process.env.GROK_HOME ?? path.join(os.homedir(), '.grok')
+  let root
+  try {
+    root = path.join(realpathSync(home), 'sessions')
+    if (!lstatSync(root).isDirectory()) return titles
+  } catch {
+    return titles
+  }
+
+  const directories = new Map<string, string>()
+  for (const [id, transcript] of sessions) {
+    if (path.isAbsolute(transcript)) directories.set(id, path.dirname(transcript))
+  }
+  if (directories.size !== sessions.size) {
+    const register = (name: string, directory: string) => {
+      if (sessions.get(name) !== 'grok://' + name) return
+      directories.set(name, directories.has(name) ? '' : directory)
+    }
+    let projects: Dirent[]
+    try {
+      projects = readdirSync(root, { withFileTypes: true })
+    } catch {
+      projects = []
+    }
+    for (const project of projects) {
+      if (!project.isDirectory()) continue
+      const directory = path.join(root, project.name)
+      register(project.name, directory)
+      try {
+        for (const name of readdirSync(directory)) register(name, path.join(directory, name))
+      } catch { continue }
+    }
+  }
+  for (const [id, directory] of directories) {
+    if (!directory || path.basename(directory) !== id) continue
+    try {
+      const actual = realpathSync(directory)
+      if (!actual.startsWith(root + path.sep) || path.basename(actual) !== id) continue
+      const file = path.join(actual, 'summary.json')
+      if (!lstatSync(file).isFile()) continue
+      const summary = parseSummaryPayload(readFileSync(file, 'utf8'), id)
+      const title = text(summary?.generated_title)?.trim()
+      if (title && !text(summary?.session_kind)?.startsWith('subagent')) titles.set(id, title)
+    } catch { continue }
+  }
+  return titles
 }
 
 async function directoriesNamed(root: string, expectedId: string): Promise<string[]> {

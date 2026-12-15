@@ -188,6 +188,31 @@ describe('Antigravity Desktop assistant hooks from the installed manifest', () =
     }
   })
 
+  it('does not refresh Desktop history on CLI or child Stops', async () => {
+    const time = Date.now() - 1000
+    const cli = transcript(B, 'antigravity-cli')
+    writeTranscript(transcript(A), user(1, time, 'Root'))
+    writeTranscript(cli, user(1, time, 'CLI'))
+    writeTranscript(transcript(B), user(1, time, 'Child'))
+    const host = summaries()
+    try {
+      host.prepare('INSERT INTO conversation_summaries (conversation_id, title) VALUES (?, ?)').run(A, 'Before')
+      await hook(A, 'Stop', 'Root')
+      host.exec("UPDATE conversation_summaries SET title = 'Later'")
+      await hook(B, 'Stop', 'CLI', { transcriptPath: cli })
+      await hook(B, 'Stop', 'Child', { rootConversationId: A })
+      const db = new DatabaseSync(path.join(ohmyc, 'timeline.db'), { readOnly: true })
+      try {
+        expect(db.prepare('SELECT summary FROM sessions WHERE session_id = ?').get('antigravity:' + A.toUpperCase())?.summary)
+          .toBe('Before')
+      } finally {
+        db.close()
+      }
+    } finally {
+      host.close()
+    }
+  })
+
   it('sends matching v1 frames once per turn, while archiving historical token steps', async () => {
     await listen()
     const time = Date.now() - 1000
