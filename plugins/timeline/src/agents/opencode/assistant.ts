@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import type { TurnOrder } from '../../shared/assistant/wire'
 import { connectAssistantSocket, opencodeKey, type AssistantEvent, type PendingApproval } from './assistant-wire'
+import { renamedRootTitle } from './title'
 
 type Context = Pick<Plugin.Context, 'location' | 'session' | 'event' | 'permission' | 'storage'>
 type Event = Plugin.Context['event'] extends { subscribe: (...args: never[]) => AsyncIterable<infer T> } ? T : never
@@ -49,6 +50,7 @@ export function createOpenCodeAssistant(ctx: Context, options: {
   const restore = ctx.storage.get(requestsKey).then(knownRequests, () => new Map<string, KnownRequest>())
   const roots = new Map<string, Session>()
   const turns = new Map<string, Turn>()
+  const renameSeq = new Map<string, number>()
   const remember = <T>(cache: Map<string, T>, key: string, value: T) => {
     cache.delete(key)
     cache.set(key, value)
@@ -137,6 +139,16 @@ export function createOpenCodeAssistant(ctx: Context, options: {
     if (event.location && (event.location.directory !== ctx.location.directory
       || ('workspaceID' in event.location && event.location.workspaceID !== ctx.location.workspaceID))) return
     const type = event.type
+    if (type === 'session.renamed') {
+      const { sessionID } = event.data
+      const { seq } = event.durable
+      if (!wire.connected() || seq <= (renameSeq.get(sessionID) ?? -1)) return
+      const title = await renamedRootTitle(ctx, sessionID)
+      if (title && wire.send({
+        type: 'metadataUpdated', eventId: event.id, key: opencodeKey(sessionID), title, occurredAtMs: Math.trunc(event.created),
+      })) remember(renameSeq, sessionID, seq)
+      return
+    }
     if (type === 'permission.asked' || type === 'permission.replied') {
       const requests = await restore
       if (!event.location) {

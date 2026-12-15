@@ -1,6 +1,6 @@
 import type { Plugin } from '@opencode/plugin'
 import type { HydratedSessionNode } from './opencode'
-import { isDefaultSessionTitle } from './title'
+import { isDefaultSessionTitle, renamedRootTitle } from './title'
 
 type Context = Pick<Plugin.Context, 'location' | 'session' | 'storage'>
 type Message = Awaited<ReturnType<Context['session']['context']>>[number]
@@ -81,10 +81,8 @@ export function createOpenCodeV2Runtime(
   } = {}) {
     if (options.renamed) {
       // A rename can arrive after the last turn, even without a complete history.
-      const info = await ctx.session.get({ sessionID })
-      const title = info.title?.trim()
-      if (info.id !== sessionID || info.parentID || info.location.directory !== ctx.location.directory) return
-      if (!title || isDefaultSessionTitle(title)) return
+      const title = await renamedRootTitle(ctx, sessionID)
+      if (!title) return
       deps.updateTitle(sessionID, title)
       const previous = await saved(sessionID)
       if (previous) await save(sessionID, { ...previous, info: { ...previous.info, title } })
