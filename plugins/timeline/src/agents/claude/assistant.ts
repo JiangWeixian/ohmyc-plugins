@@ -8,7 +8,7 @@ import { assistantSocketPath, encodeAssistantFrame, sendAssistantEvents, type Tu
 import { locateTmuxPane, tmuxPaneFromEnv, type TmuxPane } from '../../shared/assistant/tmux'
 import { text, type Payload } from '../../shared/payload'
 import { presence } from './registry'
-import { paneTitle, pendingTool, promptTurn, sessionTitle, stopProgress, toolDecision, transcriptAt } from './transcript'
+import { paneTitle, pendingTool, promptTurn, sessionTitle, stopProgress, titleBeforeTail, toolDecision, transcriptAt } from './transcript'
 
 const script = fileURLToPath(import.meta.url)
 const endpoint = assistantSocketPath()
@@ -76,7 +76,8 @@ async function finishHook(info: Prompt, outcome: TurnOutcome, occurredAtMs: numb
     const rows = transcriptAt(info.file)?.rows ?? []
     const order = promptTurn(rows, info.key.sessionId, info.promptId)
     if (order) {
-      const title = sessionTitle(rows, info.key.sessionId, current(info) ?? info)
+      const known = titleBeforeTail(info.key.sessionId, info.file)
+      const title = sessionTitle(rows, info.key.sessionId, current(info) ?? info, known)
       return sendAssistantEvents(endpoint, [{
         type: 'turnFinished',
         eventId: `claude:finish:${info.key.sessionId}:${order.turnId}`,

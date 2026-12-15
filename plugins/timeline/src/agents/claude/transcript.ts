@@ -1,17 +1,18 @@
-import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
+import { closeSync, fstatSync, openSync, readSync, statSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import type { TurnOrder } from '../../shared/assistant/wire'
+import { assistantSocketPath, type TurnOrder } from '../../shared/assistant/wire'
 import { object, text, type Payload } from '../../shared/payload'
 
 const TAIL_BYTES = 8 * 1024 * 1024
 
-export function transcriptAt(file: string, offset?: number, tailBytes = TAIL_BYTES) {
+export function transcriptAt(file: string, offset?: number) {
   let fd
   try {
     fd = openSync(file, 'r')
     const stat = fstatSync(fd)
     if (!stat.isFile()) return
-    const start = offset ?? Math.max(0, stat.size - tailBytes)
+    const start = offset ?? Math.max(0, stat.size - TAIL_BYTES)
     const size = stat.size - start
     if (size < 0 || size > TAIL_BYTES) return
     const buffer = Buffer.alloc(size)
@@ -57,8 +58,28 @@ export function sessionTitle(
   return known.custom ?? known.ai ?? name
 }
 
+export function titleBeforeTail(sessionId: string, file?: string) {
+  let db
+  try {
+    if (!file || statSync(file).size <= TAIL_BYTES) return {}
+    const { DatabaseSync } = process.getBuiltinModule('node:sqlite')
+    db = new DatabaseSync(join(dirname(assistantSocketPath()), 'timeline.db'), { readOnly: true })
+    const row = db.prepare(`
+      SELECT value FROM meta JOIN sessions ON key = agent_name || ':title:' || session_id
+      WHERE session_id = ? AND transcript_path = ? AND agent_name IN ('claude', 'claude-cli')
+    `).get(sessionId, file)
+    if (typeof row?.value !== 'string') return {}
+    const state = object(JSON.parse(row.value))
+    return { custom: text(state?.custom), ai: text(state?.ai) }
+  } catch {
+    return {}
+  } finally {
+    db?.close()
+  }
+}
+
 export function paneTitle(sessionId: string, file?: string) {
-  const known = {}
+  const known = titleBeforeTail(sessionId, file)
   let offset: number | undefined
   return (host: Payload) => {
     const chunk = file ? transcriptAt(file, offset) : undefined
