@@ -13,16 +13,20 @@ import type { ParsedSessionData } from '@ohmyc/timeline/schema'
 import { addCodexReadSkills } from './agents/codex/skill'
 import { applyCodexNames } from './agents/codex/threads'
 import { parseCursorHook } from './agents/cursor/hooks'
+import { cursorTitles } from './agents/cursor/titles'
 import { hydrateCursor } from './agents/cursor/transcript'
 import { parseGrokHook } from './agents/grok/hooks'
-import { hydrateGrok } from './agents/grok/session'
+import { grokTitles, hydrateGrok } from './agents/grok/session'
 import { parseZcodeHook } from './agents/zcode/hooks'
+import { zcodeTitles } from './agents/zcode/titles'
 import { parseKimiHook } from './agents/kimi/hooks'
-import { hydrateKimi } from './agents/kimi/session'
+import { hydrateKimi, kimiTitles } from './agents/kimi/session'
 import { runAntigravityHook } from './agents/antigravity/hooks'
-import { applyAntigravityTitles } from './agents/antigravity/titles'
-import { detectHost } from './shared/collectors/identity'
+import { antigravityTitles, desktopStop } from './agents/antigravity/titles'
+import { object } from './shared/payload'
+import { detectHost, sessionKey } from './shared/collectors/identity'
 import { ingestEvents, replayPending } from './shared/collectors/ingest-event'
+import { applyCollectorTitles, type TitleReader } from './shared/collectors/titles'
 import type { CollectorEvent, Host } from './shared/collectors/types'
 
 const cli = cac('ohmyc-timeline-ingest')
@@ -156,9 +160,18 @@ const hookParsers = {
   zcode: parseZcodeHook,
 }
 
+const titleReaders: Record<string, TitleReader> = {
+  cursor: cursorTitles,
+  zcode: zcodeTitles,
+  grok: grokTitles,
+  kimi: kimiTitles,
+  antigravity: antigravityTitles,
+}
+
 async function withCollectorWriter(
   action: (write: ReturnType<typeof createWriter>['writeSession']) => Promise<void>,
-  events: readonly CollectorEvent[] = [],
+  source?: CollectorEvent,
+  refresh = false,
 ): Promise<void> {
   let db: ReturnType<typeof openDatabase> | undefined
   let writer: ReturnType<typeof createWriter> | undefined
@@ -166,7 +179,12 @@ async function withCollectorWriter(
     await action(data => {
       db ??= openDatabase({ busyTimeoutMs: 100 })
       writer ??= createWriter(db)
-      if (data.agentName === 'antigravity') applyAntigravityTitles(db, data, events)
+      if (data.agentName) {
+        const current = source && sessionKey(source.agent, source.nativeSessionId) === data.sessionId
+        const sync = Boolean(current && refresh)
+        const read = sync || !source ? titleReaders[data.agentName] : undefined
+        applyCollectorTitles(db, data, read, sync, current ? source.title : undefined)
+      }
       return writer.writeSession(data)
     })
   } finally {
@@ -184,9 +202,14 @@ async function runHookMode(requestedHost: string): Promise<void> {
     : requestedHost as Host
   if (!host) fail('unable to detect native hook host')
   const home = collectorHome()
-  const archive = (events: CollectorEvent[]) => withCollectorWriter(async write => {
-    await ingestEvents(events, { home, hydrate, write })
-  }, events)
+  const archive = (events: CollectorEvent[]) => {
+    const refresh = host === 'antigravity' ? desktopStop(input, events)
+      : host === 'zcode' ? object(input)?.hookEventName === 'Stop'
+      : events.some(event => event.needsHydration && !event.unresolvedParent)
+    return withCollectorWriter(async write => {
+      await ingestEvents(events, { home, hydrate, write })
+    }, events[0], refresh)
+  }
   if (host === 'antigravity') return runAntigravityHook(input, home, archive)
   const events = await hookParsers[host](input, Date.now())
   if (!events.length) fail(`invalid ${host} hook payload`)

@@ -144,7 +144,7 @@ export function kimiTitles(sessions: ReadonlyMap<string, string>) {
       if (!lstatSync(file).isFile()) continue
       const state = object(JSON.parse(readFileSync(file, 'utf8')))
       const title = text(state?.title)?.trim()
-      if (state?.id === id && title) titles.set(id, title)
+      if (state?.id === id && state.titleKind !== 'replaceable' && title) titles.set(id, title)
     } catch { continue }
   }
   return titles
