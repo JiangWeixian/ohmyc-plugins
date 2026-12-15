@@ -11,14 +11,19 @@ Collects local session data from **Claude Code**, **Codex**, **Cursor CLI**, **G
 
 | Agent | Integration | Data Source |
 |-------|-------------|-------------|
-| Claude Code | Stop hook via `hooks/hooks.json` and `hooks/claude/ingest.sh` | Claude JSONL transcripts in `~/.claude/projects/` |
-| Codex | Codex plugin manifest, default `hooks/hooks.json`, and `hooks/codex/ingest.sh` | Codex JSONL sessions in `~/.codex/sessions/` and `~/.codex/archived_sessions/` |
-| Cursor CLI | Native Cursor plugin hooks | Hook events plus the transcript path supplied by Cursor when available |
+| Claude Code | Stop hook via `hooks/hooks.json` and `hooks/claude/ingest.sh` | Transcripts in `~/.claude/projects/` and user-defined titles in `~/.claude/sessions/<pid>.json` |
+| Codex | Codex plugin manifest, default `hooks/hooks.json`, and `hooks/codex/ingest.sh` | JSONL sessions in `~/.codex/sessions/` and `~/.codex/archived_sessions/`, plus thread names in `~/.codex/state_<version>.sqlite` |
+| Cursor CLI | Native Cursor plugin hooks | Hook events, the transcript when available, and titles in `~/.cursor/chats/<workspace>/<conversation_id>/meta.json` |
 | Grok Build | Native Grok plugin hooks | Hook events and the matching session files under `$GROK_HOME/sessions/` |
 | Kimi Code CLI | Native Kimi plugin hooks | Session index, metadata, and main-agent wire records under `$KIMI_CODE_HOME` |
-| ZCode | Native ZCode plugin hooks | Native turn and tool IDs; temporary per-hook transcript when needed |
-| Antigravity | Native Antigravity plugin hooks | User turns from the transcript, plus completed tool callbacks |
+| ZCode | Native ZCode plugin hooks | Turn and tool IDs, temporary transcripts when needed, and titles in `~/.zcode/cli/db/db.sqlite` |
+| Antigravity | Native Antigravity plugin hooks | User turns from the transcript, completed tool callbacks, and Desktop titles in `~/.gemini/antigravity/conversation_summaries.db` |
 | OpenCode | OpenCode plugin entry at `opencode.ts` | Real-time OpenCode lifecycle, message, and tool events |
+
+Timeline reads local title metadata without modifying it. It matches the host
+and exact session ID. A later archive from the same host can pick up delayed
+titles and renames without changing historical usage. OpenCode refreshes
+titles only when it receives events for that session.
 
 Cursor CLI `2026.09.10-fd3934a` verified local custom-manifest hook loading,
 and Grok Build `1.0.25` / `1.0.30` were tested with an additional native hook
