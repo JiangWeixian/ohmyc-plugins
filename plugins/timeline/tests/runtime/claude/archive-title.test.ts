@@ -113,10 +113,14 @@ describe('built Claude archive titles', () => {
 
   it('repairs legacy summaries and titles outside the last 64 KiB on another session’s Stop', () => {
     disk(b)
+    const large = '018bcfe5-6800-7000-8000-000000000004'
     append(a, { type: 'custom-title', customTitle: 'Manual A' },
       { type: 'system', subtype: 'away_summary', content: 'Away A' })
     append(other, { type: 'custom-title', customTitle: 'Manual other' },
       { type: 'system', content: 'x'.repeat(72000) })
+    append(large, { type: 'ai-title', aiTitle: 'Old AI' },
+      { type: 'system', content: 'x'.repeat(20 * 1024 * 1024) },
+      { type: 'custom-title', customTitle: 'Manual large' })
     const db = new DatabaseSync(join(home, 'archive', 'timeline.db'))
     try {
       const seed = db.prepare(`
@@ -126,6 +130,7 @@ describe('built Claude archive titles', () => {
       `)
       seed.run(a, file(a), statSync(file(a)).size, 'Away A', 'auto')
       seed.run(other, file(other), statSync(file(other)).size, 'first prompt', 'first_message')
+      seed.run(large, file(large), statSync(file(large)).size, 'Manual large', 'auto')
     } finally {
       db.close()
     }
@@ -133,6 +138,10 @@ describe('built Claude archive titles', () => {
     disk(b)
     expect.soft(snapshot(a)).toEqual({ ...previous, session: { ...previous.session, summary: 'Manual A' } })
     expect.soft(snapshot(other).session?.summary).toBe('Manual other')
+    expect.soft(snapshot(large).session?.summary).toBe('Manual large')
+    append(large, { type: 'custom-title', customTitle: 'Latest name' })
+    disk(b)
+    expect(snapshot(large).session?.summary).toBe('Latest name')
   })
 
   it('updates the latest away summary until a session has a name', () => {
