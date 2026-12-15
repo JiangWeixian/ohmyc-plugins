@@ -1358,6 +1358,7 @@ var CAC = class extends EventEmitter {
 var cac = (name = "") => new CAC(name);
 
 // src/ingest.ts
+import { lstatSync as lstatSync4 } from "node:fs";
 import os7 from "node:os";
 import path13 from "node:path";
 
@@ -1555,22 +1556,39 @@ function applyClaudeTitles(db, data) {
 
 // src/agents/codex/skill.ts
 import { readFileSync as readFileSync3 } from "node:fs";
-function codexReadSkills(transcriptPath) {
+function needsCodexJq(row) {
+  const record2 = object2(row);
+  if (record2?.type !== "response_item") return false;
+  const payload = object2(record2.payload);
+  if (payload?.type !== "message" || payload.role !== "user") return false;
+  let content = payload.content;
+  if (Array.isArray(content)) {
+    const parts = content.map((part) => object2(part)?.text).filter((text2) => typeof text2 === "string");
+    const joined = parts.join("\n");
+    if (joined !== joined.trim() || parts.includes("")) return true;
+    content = joined;
+  }
+  if (typeof content !== "string" || !content.includes("<skill")) return false;
+  const trimmed = content.trim();
+  return !trimmed.startsWith("<skill>") || !trimmed.endsWith("</skill>") || trimmed.includes("<skill", 1) || /<name>\s|\s<\/name>/.test(trimmed);
+}
+function addCodexReadSkills(data, preserveJq = false) {
   let raw;
   try {
-    raw = readFileSync3(transcriptPath, "utf8");
+    raw = readFileSync3(data.transcriptPath, "utf8");
   } catch {
-    return [];
+    return !preserveJq;
   }
   const skills = /* @__PURE__ */ new Set();
   for (const line of raw.split("\n")) {
-    if (!line.includes('"item_completed"')) continue;
+    if (!line.includes('"item_completed"') && !(preserveJq && line.includes('"user"'))) continue;
     let row;
     try {
       row = object2(JSON.parse(line));
     } catch {
       continue;
     }
+    if (preserveJq && needsCodexJq(row)) return false;
     const payload = object2(row?.payload);
     if (row?.type !== "event_msg" || payload?.type !== "item_completed") continue;
     const item = object2(payload.item);
@@ -1582,11 +1600,8 @@ function codexReadSkills(transcriptPath) {
       if (match) skills.add(match[1]);
     }
   }
-  return [...skills];
-}
-function addCodexReadSkills(data) {
-  const skills = codexReadSkills(data.transcriptPath);
-  if (skills.length) data.skills = [.../* @__PURE__ */ new Set([...data.skills ?? [], ...skills])];
+  if (skills.size) data.skills = [.../* @__PURE__ */ new Set([...data.skills ?? [], ...skills])];
+  return true;
 }
 
 // src/agents/codex/threads.ts
@@ -3846,13 +3861,16 @@ async function replayPending(deps) {
 
 // src/ingest.ts
 var cli = cac("ohmyc-timeline-ingest");
-cli.command("", "Ingest a single session into the timeline DB").option("--session-id <id>", "Session UUID (disk-path mode)").option("--transcript-path <path>", "Path to JSONL transcript (disk-path mode)").option("--agent-name <name>", "Agent name for disk-path mode", { default: "claude" }).option("--raw", "Read pre-parsed ParsedSessionData JSON from stdin").option("--hook <host>", "Read native cursor, grok, kimi, zcode, antigravity, or auto hook JSON from stdin").option("--replay-pending", "Replay durable collector events").option("--detect-host", "Print cursor, grok, kimi, zcode, or legacy for hook JSON on stdin").action(async (options) => {
-  if (options.detectHost) {
-    if (options.raw || options.hook || options.replayPending || options.sessionId || options.transcriptPath) {
-      fail("--detect-host cannot be combined with a write mode");
+cli.command("", "Ingest a single session into the timeline DB").option("--session-id <id>", "Session UUID (disk-path mode)").option("--transcript-path <path>", "Path to JSONL transcript (disk-path mode)").option("--agent-name <name>", "Agent name for disk-path mode", { default: "claude" }).option("--raw", "Read pre-parsed ParsedSessionData JSON from stdin").option("--hook <host>", "Read native cursor, grok, kimi, zcode, antigravity, or auto hook JSON from stdin").option("--replay-pending", "Replay durable collector events").option("--detect-host", "Print cursor, grok, kimi, zcode, or legacy for hook JSON on stdin").option("--stop", "Archive a large Stop transcript or print the fallback hook route").action(async (options) => {
+  if (options.detectHost || options.stop) {
+    const mode = options.detectHost ? "--detect-host" : "--stop";
+    if (options.detectHost && options.stop || options.raw || options.hook || options.replayPending || options.sessionId || options.transcriptPath) {
+      fail(`${mode} cannot be combined with a write mode`);
     }
-    const input = await readJsonStdin("--detect-host");
-    process.stdout.write(`${detectHost(input, process.env) ?? "legacy"}
+    const input = await readJsonStdin(mode);
+    const host = detectHost(input, process.env);
+    const archived = !host && options.stop && await archiveLargeStop(input);
+    process.stdout.write(`${archived ? "archived" : host ?? "legacy"}
 `);
     return;
   }
@@ -3881,10 +3899,39 @@ cli.command("", "Ingest a single session into the timeline DB").option("--sessio
 });
 cli.help();
 cli.parse();
-async function runDiskMode(sessionId, transcriptPath, agentName) {
+async function archiveLargeStop(input) {
+  const hook = object2(input);
+  if (hook?.hook_event_name !== "Stop" || hook.conversation_id || hook.sessionId || hook.client_type) return false;
+  const id = text(hook.session_id);
+  const file = text(hook.transcript_path);
+  if (!id || !file || !path13.isAbsolute(file)) return false;
+  const { PLUGIN_ROOT, CLAUDE_PLUGIN_ROOT, CLAUDE_SESSION_ID, AGENT_HOME } = process.env;
+  if (Boolean(PLUGIN_ROOT) === Boolean(CLAUDE_PLUGIN_ROOT)) return false;
+  if (PLUGIN_ROOT) {
+    const name = path13.basename(file);
+    if (!name.startsWith("rollout-") || !name.endsWith(`-${id}.jsonl`)) return false;
+  } else {
+    if (CLAUDE_SESSION_ID && CLAUDE_SESSION_ID !== id) return false;
+    const projects = path13.join(AGENT_HOME || path13.join(os7.homedir(), ".claude"), "projects");
+    if (path13.dirname(path13.dirname(file)) !== projects || path13.basename(file) !== id + ".jsonl") return false;
+  }
+  const stat4 = lstatSync4(file, { throwIfNoEntry: false });
+  if (!stat4?.isFile() || stat4.size < 8 * 1024 * 1024) return false;
+  return runDiskMode(id, file, PLUGIN_ROOT ? "codex" : "claude", true);
+}
+async function runDiskMode(sessionId, transcriptPath, agentName, preserveJq = false) {
   const parsed = parseTranscript(sessionId, transcriptPath, { agentName });
-  if (agentName === "codex") addCodexReadSkills(parsed);
+  if (agentName === "codex" && !addCodexReadSkills(parsed, preserveJq)) return false;
+  if (preserveJq && parsed.summarySource === "first_message" && parsed.summary.length === 140 && /[\uD800-\uDBFF]/.test(parsed.summary)) return false;
+  if (preserveJq && agentName === "claude") {
+    if (parsed.usageDetails?.status === "partial") return false;
+    parsed.startedAt = Math.floor(parsed.startedAt / 1e3) * 1e3;
+    parsed.endedAt = Math.floor(parsed.endedAt / 1e3) * 1e3;
+    parsed.durationMs = parsed.endedAt - parsed.startedAt;
+    if (!parsed.turns) parsed.summarySource = "auto";
+  }
   await archiveSession(parsed);
+  return true;
 }
 var transcriptUsageAgents = /* @__PURE__ */ new Set(["claude", "claude-cli", "codex"]);
 function applyTranscriptUsage(data) {

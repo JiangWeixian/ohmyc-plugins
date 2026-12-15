@@ -1,7 +1,9 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import {
+  appendFileSync,
   chmodSync,
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -10,6 +12,7 @@ import {
 } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 
 import { afterEach, describe, expect, it } from 'vitest'
 
@@ -74,6 +77,69 @@ describe('shared hook routing', () => {
       if (route.expected === 'claude/ingest.sh') expect(collected).toContain('claude-1')
     })
   }
+
+  it.each(['claude', 'codex'])('archives large %s Stops without a second parser', agent => {
+    const root = fixture()
+    const codex = agent === 'codex'
+    const id = '018bcfe5-6800-7000-8000-000000000001'
+    const transcript = path.join(root, (codex ? '.codex/sessions/rollout-' : '.claude/projects/-tmp-repo/') + id + '.jsonl')
+    mkdirSync(path.dirname(transcript), { recursive: true })
+    const at = '2026-06-13T01:00:03.987Z'
+    const usage = { input_tokens: 12, output_tokens: 5 }
+    const records = codex ? [
+      { type: 'session_meta', payload: { id, cwd: '/tmp/repo' } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: 'First' } },
+      { type: 'response_item', payload: { type: 'message', role: 'user', content: '<skill><name>demo</name></skill>' } },
+      { type: 'event_msg', payload: { type: 'token_count', info: { total_token_usage: usage } } },
+    ] : [
+      { type: 'user', message: { role: 'user', content: 'First' } },
+      { type: 'assistant', message: { role: 'assistant', usage, content: [{ type: 'tool_use', name: 'Skill', input: { skill: 'demo' } }] } },
+      { type: 'custom-title', sessionId: id, customTitle: 'Manual' },
+    ]
+    writeFileSync(transcript, records.map(row => JSON.stringify({ timestamp: at, ...row })).join('\n') + '\n')
+    const log = path.join(root, 'route.log')
+    const env = {
+      HOME: root, PATH: process.env.PATH, OHMYC_HOME: root, ROUTE_LOG: log,
+      ...(codex ? { PLUGIN_ROOT: root } : { CLAUDE_PLUGIN_ROOT: root, CLAUDE_SESSION_ID: id }),
+    }
+    const input = JSON.stringify({ hook_event_name: 'Stop', session_id: id, transcript_path: transcript })
+    const stop = (extra = {}, payload = input) => execFileSync('/bin/sh', [path.join(root, 'hooks/shared/ingest-stop.sh')], {
+      env: { ...env, ...extra }, input: payload, encoding: 'utf8',
+    })
+    stop()
+    expect(readFileSync(log, 'utf8')).toContain(agent + '/ingest.sh')
+    rmSync(log)
+    appendFileSync(transcript, JSON.stringify({ type: 'system', content: 'x'.repeat(8 * 1024 * 1024) }) + '\n')
+    stop(codex ? { CLAUDE_PLUGIN_ROOT: root } : { AGENT_HOME: path.join(root, 'other') })
+    expect(existsSync(log)).toBe(true)
+    rmSync(log)
+    stop({}, input.replace(id, 'wrong-id'))
+    expect(existsSync(log)).toBe(true)
+    rmSync(log)
+    expect(execFileSync(process.execPath, [path.join(root, 'dist/ingest.mjs'), '--detect-host'], {
+      env, input, encoding: 'utf8',
+    })).toBe('legacy\n')
+    expect(existsSync(path.join(root, 'timeline.db'))).toBe(false)
+    expect(stop()).toBe('')
+    expect(existsSync(log)).toBe(false)
+    const db = new DatabaseSync(path.join(root, 'timeline.db'), { readOnly: true })
+    try {
+      expect(db.prepare('SELECT * FROM sessions').get()).toMatchObject({
+        session_id: id, agent_name: agent, summary: codex ? 'First' : 'Manual', turns: 1,
+        started_at: Date.parse(at) - (codex ? 0 : 987), tokens_input: 12, tokens_output: 5,
+      })
+      expect(db.prepare('SELECT skill_name FROM session_skills').get()?.skill_name).toBe('demo')
+      expect(db.prepare('SELECT occurred_at FROM token_usage_events').get()?.occurred_at).toBe(Date.parse(at))
+    } finally {
+      db.close()
+    }
+    const unusual = codex
+      ? { type: 'response_item', payload: { type: 'message', role: 'user', content: 'explain <skill><name>x</name></skill>' } }
+      : { type: 'user', message: { role: 'user', content: '🌎'.repeat(150) } }
+    writeFileSync(transcript, JSON.stringify(unusual) + '\n' + readFileSync(transcript, 'utf8'))
+    stop()
+    expect(existsSync(log)).toBe(true)
+  })
 
   it('keeps the original Claude and Codex script paths usable', () => {
     const root = fixture()

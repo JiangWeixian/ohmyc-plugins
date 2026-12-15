@@ -6,6 +6,7 @@ import { closeDatabase, openDatabase } from '@ohmyc/timeline'
 import { parseTranscript } from '@ohmyc/timeline/ingest'
 import { createWriter } from '@ohmyc/timeline/writer'
 import { cac } from 'cac'
+import { lstatSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
@@ -41,6 +42,7 @@ cli
   .option('--hook <host>', 'Read native cursor, grok, kimi, zcode, antigravity, or auto hook JSON from stdin')
   .option('--replay-pending', 'Replay durable collector events')
   .option('--detect-host', 'Print cursor, grok, kimi, zcode, or legacy for hook JSON on stdin')
+  .option('--stop', 'Archive a large Stop transcript or print the fallback hook route')
   .action(async (options: {
     sessionId?: string
     transcriptPath?: string
@@ -49,13 +51,17 @@ cli
     hook?: string
     replayPending?: boolean
     detectHost?: boolean
+    stop?: boolean
   }) => {
-    if (options.detectHost) {
-      if (options.raw || options.hook || options.replayPending || options.sessionId || options.transcriptPath) {
-        fail('--detect-host cannot be combined with a write mode')
+    if (options.detectHost || options.stop) {
+      const mode = options.detectHost ? '--detect-host' : '--stop'
+      if ((options.detectHost && options.stop) || options.raw || options.hook || options.replayPending || options.sessionId || options.transcriptPath) {
+        fail(`${mode} cannot be combined with a write mode`)
       }
-      const input = await readJsonStdin('--detect-host')
-      process.stdout.write(`${detectHost(input, process.env) ?? 'legacy'}\n`)
+      const input = await readJsonStdin(mode)
+      const host = detectHost(input, process.env)
+      const archived = !host && options.stop && await archiveLargeStop(input)
+      process.stdout.write(`${archived ? 'archived' : host ?? 'legacy'}\n`)
       return
     }
     const diskMode = options.sessionId !== undefined || options.transcriptPath !== undefined
@@ -86,10 +92,41 @@ cli
 cli.help()
 cli.parse()
 
-async function runDiskMode(sessionId: string, transcriptPath: string, agentName: string): Promise<void> {
+async function archiveLargeStop(input: unknown) {
+  const hook = object(input)
+  if (hook?.hook_event_name !== 'Stop' || hook.conversation_id || hook.sessionId || hook.client_type) return false
+  const id = text(hook.session_id)
+  const file = text(hook.transcript_path)
+  if (!id || !file || !path.isAbsolute(file)) return false
+  const { PLUGIN_ROOT, CLAUDE_PLUGIN_ROOT, CLAUDE_SESSION_ID, AGENT_HOME } = process.env
+  if (Boolean(PLUGIN_ROOT) === Boolean(CLAUDE_PLUGIN_ROOT)) return false
+  if (PLUGIN_ROOT) {
+    const name = path.basename(file)
+    if (!name.startsWith('rollout-') || !name.endsWith(`-${id}.jsonl`)) return false
+  } else {
+    if (CLAUDE_SESSION_ID && CLAUDE_SESSION_ID !== id) return false
+    const projects = path.join(AGENT_HOME || path.join(os.homedir(), '.claude'), 'projects')
+    if (path.dirname(path.dirname(file)) !== projects || path.basename(file) !== id + '.jsonl') return false
+  }
+  const stat = lstatSync(file, { throwIfNoEntry: false })
+  if (!stat?.isFile() || stat.size < 8 * 1024 * 1024) return false
+  return runDiskMode(id, file, PLUGIN_ROOT ? 'codex' : 'claude', true)
+}
+
+async function runDiskMode(sessionId: string, transcriptPath: string, agentName: string, preserveJq = false) {
   const parsed = parseTranscript(sessionId, transcriptPath, { agentName })
-  if (agentName === 'codex') addCodexReadSkills(parsed)
+  if (agentName === 'codex' && !addCodexReadSkills(parsed, preserveJq)) return false
+  if (preserveJq && parsed.summarySource === 'first_message' && parsed.summary.length === 140
+    && /[\uD800-\uDBFF]/.test(parsed.summary)) return false
+  if (preserveJq && agentName === 'claude') {
+    if (parsed.usageDetails?.status === 'partial') return false
+    parsed.startedAt = Math.floor(parsed.startedAt / 1000) * 1000
+    parsed.endedAt = Math.floor(parsed.endedAt / 1000) * 1000
+    parsed.durationMs = parsed.endedAt - parsed.startedAt
+    if (!parsed.turns) parsed.summarySource = 'auto'
+  }
   await archiveSession(parsed)
+  return true
 }
 
 const transcriptUsageAgents = new Set(['claude', 'claude-cli', 'codex'])
