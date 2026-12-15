@@ -1365,6 +1365,7 @@ var CAC = class extends EventEmitter {
 var cac = (name = "") => new CAC(name);
 
 // src/ingest.ts
+import { spawnSync } from "node:child_process";
 import { lstatSync as lstatSync4 } from "node:fs";
 import os7 from "node:os";
 import path13 from "node:path";
@@ -3912,6 +3913,7 @@ async function archiveLargeStop(input) {
   }
   const stat4 = lstatSync4(file, { throwIfNoEntry: false });
   if (!stat4?.isFile() || stat4.size < 8 * 1024 * 1024) return false;
+  if (spawnSync("jq", ["-n", "empty"], { stdio: "ignore" }).status !== 0) return false;
   return runDiskMode(id, file, PLUGIN_ROOT ? "codex" : "claude", true);
 }
 function readSession(sessionId, transcriptPath, agentName, options = {}) {

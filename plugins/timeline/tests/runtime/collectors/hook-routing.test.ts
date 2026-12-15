@@ -110,7 +110,10 @@ describe('shared hook routing', () => {
     const stop = (extra = {}, payload = input) => execFileSync('/bin/sh', [path.join(root, 'hooks/shared/ingest-stop.sh')], {
       env: { ...env, ...extra }, input: payload, encoding: 'utf8',
     })
-    stop()
+    const brokenJq = { PATH: root + path.delimiter + process.env.PATH }
+    writeFileSync(path.join(root, 'jq'), '#!/bin/sh\n: > "$ROUTE_LOG.jq"\nexit 1\n', { mode: 0o755 })
+    stop(brokenJq)
+    expect(existsSync(log + '.jq')).toBe(false)
     expect(readFileSync(log, 'utf8')).toContain(agent + '/ingest.sh')
     rmSync(log)
     appendFileSync(transcript, JSON.stringify({ type: 'system', content: 'x'.repeat(8 * 1024 * 1024) }) + '\n')
@@ -124,13 +127,10 @@ describe('shared hook routing', () => {
       env, input, encoding: 'utf8',
     })).toBe('legacy\n')
     expect(existsSync(path.join(root, 'timeline.db'))).toBe(false)
-    if (!codex) {
-      const jq = path.join(root, 'jq')
-      writeFileSync(jq, '#!/bin/sh\nexit 1\n', { mode: 0o755 })
-      stop({ PATH: root + path.delimiter + process.env.PATH })
-      expect(readFileSync(log, 'utf8')).toContain('claude/ingest.sh')
-      rmSync(log)
-    }
+    stop(brokenJq)
+    expect(existsSync(log + '.jq')).toBe(true)
+    expect(readFileSync(log, 'utf8')).toContain(agent + '/ingest.sh')
+    rmSync(log)
     expect(stop()).toBe('')
     expect(existsSync(log)).toBe(false)
     const db = new DatabaseSync(path.join(root, 'timeline.db'), { readOnly: true })

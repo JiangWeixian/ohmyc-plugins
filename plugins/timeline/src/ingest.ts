@@ -6,6 +6,7 @@ import { closeDatabase, openDatabase } from '@ohmyc/timeline'
 import { parseTranscript } from '@ohmyc/timeline/ingest'
 import { createWriter } from '@ohmyc/timeline/writer'
 import { cac } from 'cac'
+import { spawnSync } from 'node:child_process'
 import { lstatSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -110,6 +111,7 @@ async function archiveLargeStop(input: unknown) {
   }
   const stat = lstatSync(file, { throwIfNoEntry: false })
   if (!stat?.isFile() || stat.size < 8 * 1024 * 1024) return false
+  if (spawnSync('jq', ['-n', 'empty'], { stdio: 'ignore' }).status !== 0) return false
   return runDiskMode(id, file, PLUGIN_ROOT ? 'codex' : 'claude', true)
 }
 
