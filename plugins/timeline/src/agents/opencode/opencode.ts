@@ -1006,6 +1006,14 @@ export async function setupOpenCodeV2(ctx: V2Plugin.Context) {
   const runtime = createOpenCodeV2Runtime(ctx, {
     log,
     hasExistingSession: id => Boolean(db.query('SELECT 1 FROM sessions WHERE session_id = ?').get(id)),
+    updateTitle: (id, title) => {
+      if (isDefaultSessionTitle(title)) return
+      db.query(`
+        UPDATE sessions SET summary = ?, summary_source = 'auto'
+        WHERE session_id = ? AND agent_name = 'opencode'
+          AND (summary IS NOT ? OR summary_source <> 'auto')
+      `).run(title, id, title)
+    },
     writeTree: async tree => {
       const handler = createEventHandler({
         project: path.basename(tree.info.directory), writer, log,
