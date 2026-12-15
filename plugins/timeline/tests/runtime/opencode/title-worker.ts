@@ -90,6 +90,17 @@ const v1Hydrated = await plugin.server({ ...cfg, client: { session: {
 } } })
 await v1Hydrated.event({ event: manual })
 await v1Hydrated.dispose()
+const hydrated = snapshot()
+const v1Idle = await plugin.server({ ...cfg, client: { session: {
+  get: async () => ({ data: { ...manual.properties.info, title: undefined } }),
+  messages: async () => ({ data: [
+    { info: userMessageUpdatedEvent.properties.info, parts: [messagePartUpdatedEvent.properties.part] },
+    { info: assistantMessageUpdatedEvent.properties.info, parts: [] },
+  ] }),
+  children: async () => ({ data: [] }),
+} } })
+await v1Idle.event({ event: sessionIdleEvent })
+await v1Idle.dispose()
 console.log(JSON.stringify({ initial, generated, renamed, unavailable, missing, restarted, resumed,
-  before, after, cold, hydrated: snapshot() }))
+  before, after, cold, hydrated, idle: snapshot() }))
 db.close()

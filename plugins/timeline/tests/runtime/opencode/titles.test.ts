@@ -35,7 +35,7 @@ it('keeps v2 root titles current without re-archiving turns in the shipped plugi
 })
 
 it('applies v1 title updates after idle and restart without changing the archived turn', () => {
-  const { before, after, cold, hydrated } = runBundle()
+  const { before, after, cold, hydrated, idle } = runBundle()
   const rows = [...before.rows]
   const row = rows.pop()
   expect(row).toMatchObject({ session_id: 'test-session-001', summary_source: 'first_message' })
@@ -43,4 +43,7 @@ it('applies v1 title updates after idle and restart without changing the archive
   expect.soft(after).toEqual(expected('Fix token accounting'))
   expect.soft(cold).toEqual(expected('Manual rename'))
   expect(hydrated).toEqual(expected('Manual rename'))
+  expect(idle.rows.at(-1)).toMatchObject({
+    session_id: row.session_id, summary: 'Manual rename', summary_source: 'auto', tokens_input: row.tokens_input,
+  })
 })
