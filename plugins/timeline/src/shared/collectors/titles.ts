@@ -25,7 +25,6 @@ export function sqliteTitles(
       host.close()
     }
   } catch {
-    // The host can close or migrate its database during a hook.
   }
   return titles
 }

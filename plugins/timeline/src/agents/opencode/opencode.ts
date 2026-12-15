@@ -721,11 +721,10 @@ export function createEventHandler(deps: EventHandlerDeps) {
   ): Promise<void> {
     let queued: Promise<void> = Promise.resolve()
     const routed = routingTail.catch(() => undefined).then(async () => {
-      // Hydrating a cold rename marks the whole tree dirty and rewrites usage on dispose.
       const known = getRootSessionID(sessionID)
-      const archivedUpdate = metadataOnly && !rootSessionIds.has(known)
+      const skipHydrationForArchivedUpdate = metadataOnly && !rootSessionIds.has(known)
         && !sessions.get(known)?.checkpointPending && deps.writer.hasExistingSession(known)
-      const rootID = archivedUpdate ? known : await ensureRootRoute(sessionID)
+      const rootID = skipHydrationForArchivedUpdate ? known : await ensureRootRoute(sessionID)
       queued = enqueue(rootID, () => work(rootID))
     })
     routingTail = routed.catch(() => undefined)

@@ -27,7 +27,6 @@ function transcriptTitle(id: string, file: string, archived?: Archived) {
   const chunk = transcriptAt(file, undefined, archived ? HISTORY_TAIL : undefined)
   if (!chunk) return
   const title = sessionTitle(chunk.rows, id, {})
-  // An earlier custom title still outranks a newly appended AI suggestion.
   if (archived && chunk.offset > HISTORY_TAIL && title && title !== archived.title) {
     return sessionTitle(transcriptAt(file)?.rows ?? [], id, {})
   }
