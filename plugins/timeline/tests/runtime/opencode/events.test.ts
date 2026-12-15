@@ -48,7 +48,6 @@ describe('createAccumulator', () => {
       title: null,
       sessionModel: null,
       dirty: false,
-      persisted: false,
       hydrated: false,
     })
     expect(acc.messages.size).toBe(0)
@@ -78,6 +77,7 @@ describe('createEventHandler', () => {
   }
   const mockWriter = {
     updateTitle: vi.fn(),
+    hasExistingSession: vi.fn().mockReturnValue(false),
     writeSession: vi.fn().mockReturnValue({
       sessionId: 'test-session-001',
       project: 'test-project',
@@ -91,7 +91,7 @@ describe('createEventHandler', () => {
   const createHandler = (overrides: Partial<EventHandlerDeps> = {}) =>
     createEventHandler({
       project: 'test-project',
-      writer: mockWriter as any,
+      writer: mockWriter,
       log: mockLog,
       loadSessionTree: vi.fn().mockResolvedValue(hydratedTree),
       ...overrides,
@@ -984,6 +984,17 @@ describe('createEventHandler', () => {
     expect(mockWriter.updateTitle).toHaveBeenCalledWith('test-session-001', 'Fix token accounting')
   })
 
+  it('ignores a cold child rename without rewriting its archived root at shutdown', async () => {
+    const { handler, dispose } = createHandler()
+    const event = structuredClone(childSessionCreatedEvent)
+    event.type = 'session.updated'
+    event.properties.info.title = 'Child rename'
+    await handler({ event })
+    await dispose()
+    expect(mockWriter.writeSession).not.toHaveBeenCalled()
+    expect(mockWriter.updateTitle).not.toHaveBeenCalled()
+  })
+
   it('keeps new messages dirty when a title arrives before the next idle', async () => {
     const { handler, dispose } = createHandler()
     await handler({ event: sessionCreatedEvent })
@@ -1080,6 +1091,8 @@ describe('createEventHandler', () => {
 
 describe('createTimelineHooks', () => {
   const mockWriter = {
+    updateTitle: vi.fn(),
+    hasExistingSession: vi.fn().mockReturnValue(false),
     writeSession: vi.fn().mockReturnValue({
       sessionId: 'test-session-001',
       project: 'test-project',
@@ -1105,7 +1118,7 @@ describe('createTimelineHooks', () => {
     } }
     const hooks = createTimelineHooks({
       project: 'test-project',
-      writer: mockWriter as any,
+      writer: mockWriter,
       client: client as any,
       close,
     })

@@ -15,6 +15,9 @@ import type { Plugin as V2Plugin } from '@opencode/plugin'
 import type { ParsedSessionData } from '@ohmyc/timeline/ingest'
 import { createOpenCodeAssistant } from './assistant'
 import { createOpenCodeV2Runtime } from './v2'
+import { isDefaultSessionTitle } from './title'
+
+export { isDefaultSessionTitle }
 
 const LOG_FILE = path.join(os.tmpdir(), 'timeline-plugin.log')
 
@@ -126,6 +129,33 @@ function ensureSchema(db: Database): void {
   })
 }
 
+function createOpenCodeWriter(db: Database) {
+  const writer = createWriter(db)
+  return {
+    writeSession(data: ParsedSessionData) {
+      if (data.summarySource === 'first_message' || data.summary === '(untitled session)') {
+        const saved = db.query<{ summary: string | null }, [string]>(`
+          SELECT summary FROM sessions
+          WHERE session_id = ? AND agent_name = 'opencode' AND summary_source = 'auto'
+        `).get(data.sessionId)?.summary
+        if (saved && saved !== '(untitled session)' && !isDefaultSessionTitle(saved)) {
+          return writer.writeSession({ ...data, summary: saved, summarySource: 'auto' })
+        }
+      }
+      return writer.writeSession(data)
+    },
+    hasExistingSession: (id: string) => Boolean(db.query('SELECT 1 FROM sessions WHERE session_id = ?').get(id)),
+    updateTitle(id: string, title: string) {
+      if (isDefaultSessionTitle(title)) return
+      db.query(`
+        UPDATE sessions SET summary = ?, summary_source = 'auto'
+        WHERE session_id = ? AND agent_name = 'opencode'
+          AND (summary IS NOT ? OR summary_source <> 'auto')
+      `).run(title, id, title)
+    },
+  }
+}
+
 interface MessageSnapshot {
   sessionId: string
   messageId: string
@@ -180,16 +210,8 @@ interface SessionAccumulator {
   liveRootMetadataFields: Set<RootMetadataField>
   legacySkills: Set<string>
   dirty: boolean
-  persisted: boolean
   checkpointPending: boolean
   hydrated: boolean
-}
-
-// Mirrors OpenCode session/session.ts isDefaultTitle() for generated root/child titles.
-const defaultTitlePattern = /^(?:New session|Child session) - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/
-
-export function isDefaultSessionTitle(title: string | null | undefined): boolean {
-  return !title?.trim() || defaultTitlePattern.test(title)
 }
 
 function keyed(sessionId: string, id: string): string {
@@ -219,7 +241,6 @@ export function createAccumulator(sessionId: string, project = 'unknown'): Sessi
     liveRootMetadataFields: new Set(),
     legacySkills: new Set(),
     dirty: false,
-    persisted: false,
     checkpointPending: false,
     hydrated: false,
   }
@@ -313,7 +334,7 @@ function getEventSessionID(event: any): string | undefined {
 // Dependencies injected into createEventHandler. Exported for testing.
 export interface EventHandlerDeps {
   project: string // directory basename of the active project
-  writer: ReturnType<typeof createWriter> // SQLite session writer
+  writer: ReturnType<typeof createOpenCodeWriter> // SQLite session writer
   log: typeof log // logging function
   loadSessionTree: LoadSessionTree
 }
@@ -355,7 +376,6 @@ export function createEventHandler(deps: EventHandlerDeps) {
     acc.endedAt = Date.now()
     try {
       deps.writer.writeSession(toParsedSessionData(acc))
-      acc.persisted = true
       acc.dirty = false
       acc.checkpointPending = false
       return true
@@ -575,12 +595,11 @@ export function createEventHandler(deps: EventHandlerDeps) {
       if (source === 'live') acc.liveRootMetadataFields.add(field)
     }
 
-    if (info.title !== undefined) assign('title', String(info.title))
+    if (!isDefaultSessionTitle(info.title)) assign('title', info.title.trim())
     if (info.time?.created !== undefined) assign('startedAt', Number(info.time.created))
     if (info.time?.updated !== undefined) assign('endedAt', Number(info.time.updated))
     if (info.model?.id) assign('sessionModel', String(info.model.id))
     else if (info.modelID) assign('sessionModel', String(info.modelID))
-    acc.dirty = true
   }
 
   function collectHydratedNodes(tree: HydratedSessionNode): Array<{ sessionID: string; node: HydratedSessionNode }> {
@@ -619,7 +638,6 @@ export function createEventHandler(deps: EventHandlerDeps) {
     for (const key of source.partTombstones) target.partTombstones.add(key)
     for (const skill of source.legacySkills) target.legacySkills.add(skill)
     target.dirty ||= source.dirty
-    target.persisted ||= source.persisted
     target.checkpointPending ||= source.checkpointPending
   }
 
@@ -656,6 +674,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
     for (const { sessionID } of nodes.slice(1)) childToParent.set(sessionID, rootSessionID)
     if (observedSessionID !== rootSessionID) childToParent.set(observedSessionID, rootSessionID)
     applyRootMetadata(acc, tree.info, 'hydrated')
+    acc.dirty = true
     for (const { sessionID, node } of nodes) {
       for (const message of node.messages) putMessageSnapshot(acc, sessionID, message.info, 'hydrated')
       for (const skill of node.skills ?? []) acc.legacySkills.add(skill)
@@ -695,10 +714,18 @@ export function createEventHandler(deps: EventHandlerDeps) {
     return hydration
   }
 
-  function routeAndEnqueue(sessionID: string, work: (rootID: string) => Promise<void>): Promise<void> {
+  function routeAndEnqueue(
+    sessionID: string,
+    work: (rootID: string) => Promise<void>,
+    metadataOnly = false,
+  ): Promise<void> {
     let queued: Promise<void> = Promise.resolve()
     const routed = routingTail.catch(() => undefined).then(async () => {
-      const rootID = await ensureRootRoute(sessionID)
+      // Hydrating a cold rename marks the whole tree dirty and rewrites usage on dispose.
+      const known = getRootSessionID(sessionID)
+      const archivedUpdate = metadataOnly && !rootSessionIds.has(known)
+        && !sessions.get(known)?.checkpointPending && deps.writer.hasExistingSession(known)
+      const rootID = archivedUpdate ? known : await ensureRootRoute(sessionID)
       queued = enqueue(rootID, () => work(rootID))
     })
     routingTail = routed.catch(() => undefined)
@@ -742,9 +769,12 @@ export function createEventHandler(deps: EventHandlerDeps) {
       const sessionID = getEventSessionID(event)
       if (!sessionID) return Promise.resolve()
 
-      const parentID = event.type === 'session.created'
-        ? event.properties?.info?.parentID as string | undefined
-        : undefined
+      const info = event.properties?.info
+      if (event.type === 'session.updated' && (info?.parentID || (info?.id && info.id !== sessionID))) {
+        return Promise.resolve()
+      }
+      const metadataOnly = event.type === 'session.updated' && info?.id === sessionID
+      const parentID = event.type === 'session.created' ? info?.parentID as string | undefined : undefined
       if (parentID) {
         const rootParentID = getRootSessionID(parentID)
         childToParent.set(sessionID, rootParentID)
@@ -763,20 +793,12 @@ export function createEventHandler(deps: EventHandlerDeps) {
           switch (event.type) {
             case 'session.created':
             case 'session.updated': {
-              const info = event.properties?.info
-              let titleChanged = false
-              if (!isChild(sessionID)) {
-                titleChanged = info?.title !== undefined
-                  && String(info.title) !== acc.title
-                  && !isDefaultSessionTitle(String(info.title))
-                if (info) applyRootMetadata(acc, info, 'live')
+              if (info && !isChild(sessionID)) {
+                applyRootMetadata(acc, info, 'live')
+                if (!metadataOnly) acc.dirty = true
+                else if (!acc.checkpointPending && info.title?.trim()) deps.writer.updateTitle(sessionID, info.title.trim())
               }
-              if (event.type === 'session.updated' && (
-                acc.checkpointPending
-                || (acc.persisted && titleChanged)
-              )) {
-                await checkpoint(acc)
-              }
+              if (event.type === 'session.updated' && acc.checkpointPending) await checkpoint(acc)
               break
             }
 
@@ -890,7 +912,7 @@ export function createEventHandler(deps: EventHandlerDeps) {
         } catch (error) {
           deps.log('error', 'Event handler error', { error: error instanceof Error ? error.message : String(error) })
         }
-      })
+      }, metadataOnly)
     },
 
     toolExecuteBefore: async (
@@ -955,7 +977,7 @@ export async function disposeTimelineRuntime(
 
 export function createTimelineHooks(input: {
   project: string
-  writer: ReturnType<typeof createWriter>
+  writer: ReturnType<typeof createOpenCodeWriter>
   client: Parameters<typeof createSessionTreeLoader>[0]
   close: () => void
 }) {
@@ -980,11 +1002,11 @@ export const TimelinePlugin: Plugin = async (input) => {
   const project = getProjectName(input)
 
   let db: Database | undefined
-  let writer: ReturnType<typeof createWriter> | undefined
+  let writer: ReturnType<typeof createOpenCodeWriter> | undefined
 
   try {
     db = ensureDb()
-    writer = createWriter(db)
+    writer = createOpenCodeWriter(db)
   } catch (error) {
     // Return empty hooks on DB failure — the plugin is non-essential and
     // should not crash the OpenCode host process.
@@ -1002,18 +1024,11 @@ export const TimelinePlugin: Plugin = async (input) => {
 
 export async function setupOpenCodeV2(ctx: V2Plugin.Context) {
   const db = ensureDb()
-  const writer = createWriter(db)
+  const writer = createOpenCodeWriter(db)
   const runtime = createOpenCodeV2Runtime(ctx, {
     log,
-    hasExistingSession: id => Boolean(db.query('SELECT 1 FROM sessions WHERE session_id = ?').get(id)),
-    updateTitle: (id, title) => {
-      if (isDefaultSessionTitle(title)) return
-      db.query(`
-        UPDATE sessions SET summary = ?, summary_source = 'auto'
-        WHERE session_id = ? AND agent_name = 'opencode'
-          AND (summary IS NOT ? OR summary_source <> 'auto')
-      `).run(title, id, title)
-    },
+    hasExistingSession: writer.hasExistingSession,
+    updateTitle: writer.updateTitle,
     writeTree: async tree => {
       const handler = createEventHandler({
         project: path.basename(tree.info.directory), writer, log,
