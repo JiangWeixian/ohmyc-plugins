@@ -6,20 +6,21 @@ diff --git a/dist/chunk-FYCCZAWM.js b/dist/chunk-FYCCZAWM.js
 -import { readFileSync, statSync } from "fs";
 +import { closeSync, openSync, readSync, statSync } from "fs";
  import os from "os";
-@@ -48,5 +48,30 @@
+@@ -48,11 +48,37 @@
  function parseUsageEvents(content, source) {
 -  if (!["codex", "claude", "claude-cli"].includes(source)) {
 -    return { events: [], status: "unavailable" };
 -  }
 +  return readRows(content.split("\n"), source);
 +}
-+function* transcriptLines(file) {
++function* transcriptLines(file, position = 0) {
 +  const fd = openSync(file, "r");
 +  try {
 +    let buffer = Buffer.allocUnsafe(256 * 1024);
 +    let pending = 0;
 +    while (true) {
-+      const count = readSync(fd, buffer, pending, buffer.length - pending, null);
++      const count = readSync(fd, buffer, pending, buffer.length - pending, position);
++      position += count;
 +      const chunk = buffer.subarray(0, pending + count);
 +      if (!count) {
 +        if (pending) yield chunk.toString("utf8");
@@ -37,15 +38,20 @@ diff --git a/dist/chunk-FYCCZAWM.js b/dist/chunk-FYCCZAWM.js
 +    closeSync(fd);
 +  }
 +}
-+function readRows(lines, source, transcriptPath, visit) {
++function readRows(lines, source, transcriptPath, visit, resume) {
 +  const supported = ["codex", "claude", "claude-cli"].includes(source);
    let partial = false;
-@@ -56,3 +81,3 @@
+-  let model = null;
+-  let offset = 0;
+-  let previous = { input: 0, output: 0, cached: 0 };
++  let model = resume?.model ?? null;
++  let offset = resume?.fileSize ?? 0;
++  let previous = { input: resume?.tokensInput ?? 0, output: resume?.tokensOutput ?? 0, cached: resume?.tokensCached ?? 0 };
    const events = /* @__PURE__ */ new Map();
 -  for (const line of content.split("\n")) {
 +  for (const line of lines) {
      const position = offset;
-@@ -66,2 +91,10 @@
+@@ -66,2 +92,10 @@
      } catch {
 +      if (visit) {
 +        try {
@@ -56,28 +62,30 @@ diff --git a/dist/chunk-FYCCZAWM.js b/dist/chunk-FYCCZAWM.js
 +        if (row) visit(row);
 +      }
        partial = true;
-@@ -69,3 +102,4 @@
+@@ -69,3 +103,4 @@
      }
 -    if (!row) {
 +    if (row) visit?.(row);
 +    if (!row || !supported) {
        continue;
-@@ -122,2 +156,3 @@
+@@ -122,3 +157,4 @@
    }
+-  return { events: [...events.values()], status: partial ? "partial" : events.size > 0 ? "complete" : "unavailable" };
 +  if (!supported) return { events: [], status: "unavailable" };
-   return { events: [...events.values()], status: partial ? "partial" : events.size > 0 ? "complete" : "unavailable" };
-@@ -129,3 +164,3 @@
++  return { events: [...events.values()], status: partial ? "partial" : resume || events.size > 0 ? "complete" : "unavailable" };
+ }
+@@ -129,3 +165,3 @@
    if (agentName === "codex") {
 -    return parseCodexTranscript(sessionId, transcriptPath);
-+    return parseCodexTranscript(sessionId, transcriptPath, options?.onCodexRecord);
++    return parseCodexTranscript(sessionId, transcriptPath, options);
    }
-@@ -133,5 +168,2 @@
+@@ -133,5 +169,2 @@
    const fileSize = fileStat.size;
 -  const buffer = readFileSync(transcriptPath);
 -  const content = buffer.toString("utf8");
 -  const lines = content.split("\n");
    let firstTimestamp = null;
-@@ -146,14 +178,3 @@
+@@ -146,14 +179,3 @@
    let model = null;
 -  for (const line of lines) {
 -    const trimmed = line.trim();
@@ -93,31 +101,39 @@ diff --git a/dist/chunk-FYCCZAWM.js b/dist/chunk-FYCCZAWM.js
 -    }
 +  const usageDetails = readRows(transcriptLines(transcriptPath), agentName, transcriptPath, (parsed) => {
      const timestamp = parsed.timestamp;
-@@ -189,3 +210,3 @@
+@@ -189,3 +211,3 @@
          }
 -        usageRecords.push(parsed);
 +        if (message.usage) usageRecords.push({ type, message: { role: message.role, id: message.id, usage: message.usage } });
          const content2 = message.content;
-@@ -214,3 +235,3 @@
+@@ -214,3 +236,3 @@
      }
 -  }
 +  });
    if (summary === null && firstUserMessage !== null) {
-@@ -234,3 +255,3 @@
+@@ -234,3 +256,3 @@
      ...collectClaudeUsage(usageRecords),
 -    usageDetails: parseUsageEvents(content, agentName),
 +    usageDetails,
      summary,
-@@ -244,6 +265,5 @@
+@@ -244,29 +266,18 @@
  }
 -function parseCodexTranscript(sessionId, transcriptPath) {
-+function parseCodexTranscript(sessionId, transcriptPath, onCodexRecord) {
++function parseCodexTranscript(sessionId, transcriptPath, { onCodexRecord, resume }) {
    const fileStat = statSync(transcriptPath);
    const fileSize = fileStat.size;
 -  const lines = readFileSync(transcriptPath, "utf8").split("\n");
-   let firstTimestamp = null;
-@@ -259,14 +279,4 @@
-   const skills = /* @__PURE__ */ new Set();
+-  let firstTimestamp = null;
+-  let lastTimestamp = null;
+-  let project = "unknown";
+-  let model = null;
+-  let firstUserMessage = null;
+-  let turns = 0;
+-  let tokensInput = 0;
+-  let tokensOutput = 0;
+-  let tokensCached = 0;
+-  const toolCounts = /* @__PURE__ */ new Map();
+-  const skills = /* @__PURE__ */ new Set();
 -  for (const line of lines) {
 -    const trimmed = line.trim();
 -    if (!trimmed) {
@@ -130,25 +146,36 @@ diff --git a/dist/chunk-FYCCZAWM.js b/dist/chunk-FYCCZAWM.js
 -      console.error(`Malformed JSON line in ${transcriptPath}: ${trimmed.slice(0, 200)}`);
 -      continue;
 -    }
-+  const usageDetails = readRows(transcriptLines(transcriptPath), "codex", transcriptPath, (parsed) => {
++  let firstTimestamp = resume?.startedAt ?? null;
++  let lastTimestamp = resume?.endedAt ?? null;
++  let project = resume?.project ?? "unknown";
++  let model = resume?.model ?? null;
++  let firstUserMessage = resume?.turns ? resume.summary : null;
++  let turns = resume?.turns ?? 0;
++  let tokensInput = resume?.tokensInput ?? 0;
++  let tokensOutput = resume?.tokensOutput ?? 0;
++  let tokensCached = resume?.tokensCached ?? 0;
++  const toolCounts = new Map(resume?.tools.map((tool) => [tool.toolName, tool.callCount]));
++  const skills = new Set(resume?.skills);
++  const usageDetails = readRows(transcriptLines(transcriptPath, resume?.fileSize), "codex", transcriptPath, (parsed) => {
 +    onCodexRecord?.(parsed);
      const timestamp = parsed.timestamp;
-@@ -289,3 +299,3 @@
+@@ -289,3 +300,3 @@
      if (!payload) {
 -      continue;
 +      return;
      }
-@@ -311,3 +321,3 @@
+@@ -311,3 +322,3 @@
      if (parsed.type !== "response_item") {
 -      continue;
 +      return;
      }
-@@ -335,3 +345,3 @@
+@@ -335,3 +346,3 @@
      }
 -  }
-+  });
++  }, resume);
    const summary = firstUserMessage ? truncateSummary(firstUserMessage) : "(untitled session)";
-@@ -343,3 +353,3 @@
+@@ -343,3 +354,3 @@
      agentName: "codex",
 -    usageDetails: parseUsageEvents(readFileSync(transcriptPath, "utf8"), "codex"),
 +    usageDetails,
@@ -159,4 +186,47 @@ diff --git a/dist/ingest.d.ts b/dist/ingest.d.ts
 @@ -7,2 +7,3 @@
      agentName?: string | null;
 +    onCodexRecord?: (row: unknown) => void;
+ }
+@@ -18,3 +19,3 @@
+  */
+-declare function parseTranscript(sessionId: string, transcriptPath: string, options?: TranscriptParseOptions): ParsedSessionData;
++declare function parseTranscript(sessionId: string, transcriptPath: string, options?: TranscriptParseOptions & { resume?: ParsedSessionData }): ParsedSessionData;
+ /**
+diff --git a/dist/chunk-HH4GFJS4.js b/dist/chunk-HH4GFJS4.js
+--- a/dist/chunk-HH4GFJS4.js
++++ b/dist/chunk-HH4GFJS4.js
+@@ -5,3 +5,3 @@
+ // src/usage-storage.ts
+-function storeUsageDetails(db, session, details, ingestedAt) {
++function storeUsageDetails(db, session, details, ingestedAt, carriedTokens) {
+   const insertUsage = db.prepare(`INSERT INTO token_usage_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+@@ -17,5 +17,5 @@
+   const total = totalSessionTokens(session);
+-  const eventTotal = details.events.reduce((sum, e) => sum + e.tokensInput + e.tokensOutput + e.tokensCached, 0);
++  const eventTotal = details.events.reduce((sum, e) => sum + e.tokensInput + e.tokensOutput + e.tokensCached, carriedTokens ?? 0);
+   const status = details.status === "complete" && total !== eventTotal ? "partial" : details.status;
+-  if (status === "complete") {
++  if (status === "complete" && carriedTokens === void 0) {
+     clearUsage.run(source, session.session_id);
+@@ -64,3 +64,3 @@
+   return {
+-    writeSession(data) {
++    writeSession(data, options) {
+       const existingRow = checkExisting.get(data.sessionId);
+@@ -70,2 +70,3 @@
+       const transaction = db.transaction(() => {
++        options?.beforeWrite?.(ingestedAt);
+         upsertSession.run(
+@@ -96,3 +97,3 @@
+             tokens_cached: data.tokensCached
+-          }, data.usageDetails, ingestedAt);
++          }, data.usageDetails, ingestedAt, options?.carriedTokens);
+         }
+diff --git a/dist/writer.d.ts b/dist/writer.d.ts
+--- a/dist/writer.d.ts
++++ b/dist/writer.d.ts
+@@ -27,3 +27,3 @@
+     /** Upserts a complete session record and its associated tools/skills. */
+-    writeSession: (data: ParsedSessionData) => IngestResult;
++    writeSession: (data: ParsedSessionData, options?: { carriedTokens?: number; beforeWrite?: (ingestedAt: number) => void }) => IngestResult;
  }

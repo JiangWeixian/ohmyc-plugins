@@ -1,8 +1,8 @@
 import { object } from '../../shared/payload'
 
-export function codexJqGuard() {
-  let turnCwd: string | undefined
-  let firstPrompt = true
+export function codexJqGuard(turns?: number) {
+  let turnCwd: string | undefined | null = turns === undefined ? undefined : null
+  let firstPrompt = !turns
   return (value: unknown) => {
     const row = object(value)
     const payload = object(row?.payload)
