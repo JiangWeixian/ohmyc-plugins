@@ -77,6 +77,7 @@ describe('createEventHandler', () => {
     }],
   }
   const mockWriter = {
+    updateTitle: vi.fn(),
     writeSession: vi.fn().mockReturnValue({
       sessionId: 'test-session-001',
       project: 'test-project',
@@ -971,7 +972,7 @@ describe('createEventHandler', () => {
     expect(acc.toolPartIndex.has(toolPartKey)).toBe(false)
   })
 
-  it('rewrites a persisted checkpoint when a generated title arrives late', async () => {
+  it('updates only the title when a generated title arrives after idle', async () => {
     const { handler } = createHandler()
     await handler({ event: sessionCreatedEvent })
     await handler({ event: userMessageUpdatedEvent })
@@ -979,8 +980,22 @@ describe('createEventHandler', () => {
     await handler({ event: sessionIdleEvent })
     await handler({ event: sessionTitleUpdatedEvent })
 
-    expect(mockWriter.writeSession).toHaveBeenCalledTimes(2)
-    expect(mockWriter.writeSession.mock.calls.at(-1)![0].summary).toBe('Fix token accounting')
+    expect(mockWriter.writeSession).toHaveBeenCalledTimes(1)
+    expect(mockWriter.updateTitle).toHaveBeenCalledWith('test-session-001', 'Fix token accounting')
+  })
+
+  it('keeps new messages dirty when a title arrives before the next idle', async () => {
+    const { handler, dispose } = createHandler()
+    await handler({ event: sessionCreatedEvent })
+    await handler({ event: userMessageUpdatedEvent })
+    await handler({ event: sessionIdleEvent })
+    await handler({ event: userMessageUpdatedEvent2 })
+    await handler({ event: sessionTitleUpdatedEvent })
+    expect(mockWriter.writeSession).toHaveBeenCalledTimes(1)
+    await dispose()
+    expect(mockWriter.writeSession.mock.calls.at(-1)![0]).toMatchObject({
+      turns: 2, summary: 'Fix token accounting',
+    })
   })
 
   it('retains dirty state and retries after a writer failure', async () => {
