@@ -190,6 +190,11 @@ describe('native Cursor and Grok plugin metadata', () => {
 })
 
 describe('Codex Git install contents', () => {
+  it('keeps the node: prefix on SQLite in the bundled assistant hook', () => {
+    const hook = readFileSync(new URL('../../dist/codex/assistant.mjs', import.meta.url), 'utf8')
+    expect(hook).toMatch(/['"]node:sqlite['"]/)
+  })
+
   it('keeps built runtime files available for Git-backed Codex installs', () => {
     const repoRoot = path.resolve(import.meta.dirname, '../..')
     const runtimeFiles = [

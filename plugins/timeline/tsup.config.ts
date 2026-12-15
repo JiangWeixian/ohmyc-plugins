@@ -11,6 +11,8 @@ export default defineConfig({
   clean: false,
   bundle: true,
   platform: 'node',
+  // SQLite is a built-in only under its node:sqlite specifier.
+  removeNodeProtocol: false,
   target: 'node22',
   outExtension: () => ({ js: '.mjs' }),
   external: ['node:sqlite'],

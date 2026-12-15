@@ -1,16 +1,16 @@
 // src/agents/claude/assistant.ts
-import { spawn } from "child_process";
-import { readFileSync, statSync } from "fs";
-import { createConnection as createConnection2 } from "net";
-import { homedir as homedir2 } from "os";
-import path3 from "path";
-import { setTimeout as delay } from "timers/promises";
-import { fileURLToPath } from "url";
+import { spawn } from "node:child_process";
+import { readFileSync, statSync } from "node:fs";
+import { createConnection as createConnection2 } from "node:net";
+import { homedir as homedir2 } from "node:os";
+import path3 from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 
 // src/shared/assistant/wire.ts
-import { createConnection } from "net";
-import { homedir } from "os";
-import path from "path";
+import { createConnection } from "node:net";
+import { homedir } from "node:os";
+import path from "node:path";
 function assistantSocketPath(home = process.env.OHMYC_HOME) {
   return path.join(home || path.join(homedir(), ".config", "ohmyc"), "assistant-events.sock");
 }
@@ -32,9 +32,9 @@ function sendAssistantEvents(socketPath, events, timeoutMs) {
 }
 
 // src/shared/assistant/tmux.ts
-import { execFile } from "child_process";
-import path2 from "path";
-import { promisify } from "util";
+import { execFile } from "node:child_process";
+import path2 from "node:path";
+import { promisify } from "node:util";
 var exec = promisify(execFile);
 function tmuxPaneFromEnv(env) {
   const socketPath = /^(.+),\d+,\d+$/.exec(env.TMUX ?? "")?.[1];
@@ -73,8 +73,8 @@ function object(value) {
 }
 
 // src/agents/claude/transcript.ts
-import { closeSync, fstatSync, openSync, readSync } from "fs";
-import { isDeepStrictEqual } from "util";
+import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { isDeepStrictEqual } from "node:util";
 var TAIL_BYTES = 8 * 1024 * 1024;
 function transcriptAt(file, offset) {
   let fd;
