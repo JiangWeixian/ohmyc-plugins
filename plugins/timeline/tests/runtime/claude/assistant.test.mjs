@@ -28,6 +28,11 @@ describe('Claude assistant bridge', () => {
   it.each([
     { title: 'workspace-1', rows: [] },
     {
+      title: 'Archived user name',
+      large: true,
+      rows: [{ type: 'ai-title', aiTitle: 'New suggestion' }],
+    },
+    {
       title: 'User title',
       host: { name: 'User title', nameSource: 'user' },
       rows: [{ type: 'ai-title', aiTitle: 'AI title' }],
@@ -52,7 +57,7 @@ describe('Claude assistant bridge', () => {
         { type: 'custom-title', customTitle: null },
       ],
     },
-  ])('reports an interrupt with title $title from the built Claude hook', async ({ title, rows, host }) => {
+  ])('reports an interrupt with title $title from the built Claude hook', async ({ title, rows, host, large }) => {
     const root = path.resolve(import.meta.dirname, '../../..')
     const home = mkdtempSync('/tmp/claude-hook-')
     const sessionId = '018bcfe5-6800-7000-8000-000000000001'
@@ -70,7 +75,13 @@ describe('Claude assistant bridge', () => {
         kind: 'interactive', sessionId, pid: process.pid, startedAt: 1, name: 'workspace-1', nameSource: 'derived', ...host,
       }))
       const transcript = [{ ...prompt, sessionId, promptId }, ...rows.map(row => ({ sessionId, ...row }))]
-      writeFileSync(file, transcript.map(row => JSON.stringify(row)).join('\n') + '\n')
+      if (large) {
+        writeFileSync(file, JSON.stringify({ sessionId, type: 'custom-title', customTitle: 'Archived user name' }) + '\n')
+        execFileSync(process.execPath, [path.join(root, 'dist/ingest.mjs'), '--session-id', sessionId, '--transcript-path', file],
+          { env: { HOME: home, OHMYC_HOME: home, CLAUDE_CONFIG_DIR: home } })
+        appendFileSync(file, JSON.stringify({ sessionId, type: 'system', content: 'x'.repeat(8 * 1024 * 1024) }) + '\n')
+      }
+      appendFileSync(file, transcript.map(row => JSON.stringify(row)).join('\n') + '\n')
       const manifest = JSON.parse(readFileSync(path.join(root, 'hooks/claude/hooks.json'), 'utf8'))
       execFileSync('sh', ['-c', manifest.hooks.Interrupt[0].hooks[0].command], {
         cwd: home,
@@ -78,11 +89,20 @@ describe('Claude assistant bridge', () => {
         input: JSON.stringify({ hook_event_name: 'Interrupt', session_id: sessionId, prompt_id: promptId, transcript_path: file }),
       })
       await vi.waitFor(() => expect(received).toMatch(/\n$/), { timeout: 3000 })
-      expect(JSON.parse(received)).toMatchObject({
+      expect.soft(JSON.parse(received)).toMatchObject({
         v: 1, type: 'turnFinished', outcome: 'interrupted', key: { agent: 'claude', sessionId }, title,
         turnOrder: { turnId: promptId, hostStartedAtMs: Date.parse(at) },
       })
+      if (large) {
+        vi.stubEnv('OHMYC_HOME', home)
+        const binding = paneTitle(sessionId, file)
+        const derived = { name: 'workspace-1', nameSource: 'derived' }
+        expect.soft(binding(derived)).toBe('Archived user name')
+        appendFileSync(file, JSON.stringify({ sessionId, type: 'custom-title', customTitle: 'New name' }) + '\n')
+        expect(binding(derived)).toBe('New name')
+      }
     } finally {
+      if (large) vi.unstubAllEnvs()
       server.close()
       rmSync(home, { recursive: true, force: true })
     }
