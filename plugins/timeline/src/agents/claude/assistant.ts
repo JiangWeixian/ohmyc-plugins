@@ -1,17 +1,16 @@
 import { spawn } from 'node:child_process'
 import { readFileSync, statSync } from 'node:fs'
 import { createConnection, type Socket } from 'node:net'
-import { homedir } from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { assistantSocketPath, encodeAssistantFrame, sendAssistantEvents, type TurnOutcome } from '../../shared/assistant/wire'
 import { locateTmuxPane, tmuxPaneFromEnv, type TmuxPane } from '../../shared/assistant/tmux'
-import { object, text, type Payload } from '../../shared/payload'
+import { text, type Payload } from '../../shared/payload'
+import { presence } from './registry'
 import { paneTitle, pendingTool, promptTurn, sessionTitle, stopProgress, toolDecision, transcriptAt } from './transcript'
 
 const script = fileURLToPath(import.meta.url)
-const registry = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(homedir(), '.claude'), 'sessions')
 const endpoint = assistantSocketPath()
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
@@ -38,15 +37,6 @@ type Observation = Stop | Binding | Permission | (Prompt & {
   occurredAtMs: number
   outcome: TurnOutcome
 })
-
-function presence(pid: number) {
-  try {
-    process.kill(pid, 0)
-    return object(JSON.parse(readFileSync(path.join(registry, `${pid}.json`), 'utf8')))
-  } catch {
-    return undefined
-  }
-}
 
 function current(info: Session) {
   const host = presence(info.pid)

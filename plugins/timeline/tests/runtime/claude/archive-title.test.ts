@@ -110,6 +110,12 @@ describe('built Claude archive titles', () => {
     expect(snapshot(a)).toEqual({
       ...original, session: { ...original.session, summary: 'Late rename', summary_source: 'auto' },
     })
+    append(a,
+      { type: 'system', content: 'x'.repeat(72000) },
+      { type: 'ai-title', aiTitle: 'Later AI suggestion' },
+    )
+    disk(b)
+    expect(snapshot(a).session?.summary).toBe('Late rename')
     expect(snapshot(other)).toEqual(cursor)
     expect(snapshot(b).session?.summary).toBe('first prompt')
   })

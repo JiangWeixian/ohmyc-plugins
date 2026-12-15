@@ -5,13 +5,13 @@ import { object, text, type Payload } from '../../shared/payload'
 
 const TAIL_BYTES = 8 * 1024 * 1024
 
-export function transcriptAt(file: string, offset?: number) {
+export function transcriptAt(file: string, offset?: number, tailBytes = TAIL_BYTES) {
   let fd
   try {
     fd = openSync(file, 'r')
     const stat = fstatSync(fd)
     if (!stat.isFile()) return
-    const start = offset ?? Math.max(0, stat.size - TAIL_BYTES)
+    const start = offset ?? Math.max(0, stat.size - tailBytes)
     const size = stat.size - start
     if (size < 0 || size > TAIL_BYTES) return
     const buffer = Buffer.alloc(size)

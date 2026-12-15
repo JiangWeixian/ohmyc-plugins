@@ -10,6 +10,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import type { ParsedSessionData } from '@ohmyc/timeline/schema'
+import { applyClaudeTitles } from './agents/claude/archive'
 import { addCodexReadSkills } from './agents/codex/skill'
 import { applyCodexNames } from './agents/codex/threads'
 import { parseCursorHook } from './agents/cursor/hooks'
@@ -113,6 +114,7 @@ async function archiveSession(data: ParsedSessionData): Promise<void> {
   const db = openDatabase()
   try {
     if (data.agentName === 'codex') await applyCodexNames(db, data)
+    if (data.agentName === 'claude' || data.agentName === 'claude-cli') applyClaudeTitles(db, data)
     createWriter(db).writeSession(data)
   } finally {
     closeDatabase(db)
