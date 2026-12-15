@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -91,6 +91,56 @@ describe('built Claude archive titles', () => {
     writeFileSync(file(a), '{"type":"ai-title"')
     disk(a)
     expect(snapshot(a).session?.summary).toBe('Live rename')
+  })
+
+  it('keeps an earlier manual name when the transcript grows beyond the assistant tail', () => {
+    append(a, { type: 'custom-title', customTitle: 'Manual' })
+    disk(a)
+    const before = snapshot(a)
+    expect(before.session?.summary).toBe('Manual')
+    append(a,
+      { type: 'system', content: 'x'.repeat(8 * 1024 * 1024 + 100) },
+      { type: 'ai-title', aiTitle: 'Generated' },
+    )
+    disk(b)
+    expect.soft(snapshot(a)).toEqual(before)
+    disk(a)
+    expect.soft(snapshot(a).session?.summary).toBe('Manual')
+    append(a, { type: 'custom-title', customTitle: 'Renamed again' })
+    disk(b)
+    expect(snapshot(a).session?.summary).toBe('Renamed again')
+  })
+
+  it('repairs legacy summaries and titles outside the last 64 KiB on another session’s Stop', () => {
+    disk(b)
+    append(a, { type: 'custom-title', customTitle: 'Manual A' },
+      { type: 'system', subtype: 'away_summary', content: 'Away A' })
+    append(other, { type: 'custom-title', customTitle: 'Manual other' },
+      { type: 'system', content: 'x'.repeat(72000) })
+    const db = new DatabaseSync(join(home, 'archive', 'timeline.db'))
+    try {
+      const seed = db.prepare(`
+        INSERT INTO sessions (session_id, agent_name, transcript_path, last_offset, summary, summary_source,
+          project, started_at, ended_at, duration_ms, turns, tokens_input, tokens_output, tokens_cached, ingested_at)
+        VALUES (?, 'claude', ?, ?, ?, ?, 'project', 10, 15, 5, 1, 13, 7, 3, 25)
+      `)
+      seed.run(a, file(a), statSync(file(a)).size, 'Away A', 'auto')
+      seed.run(other, file(other), statSync(file(other)).size, 'first prompt', 'first_message')
+    } finally {
+      db.close()
+    }
+    const previous = snapshot(a)
+    disk(b)
+    expect.soft(snapshot(a)).toEqual({ ...previous, session: { ...previous.session, summary: 'Manual A' } })
+    expect.soft(snapshot(other).session?.summary).toBe('Manual other')
+  })
+
+  it('updates the latest away summary until a session has a name', () => {
+    for (const content of ['Away 1', 'Away 2']) {
+      append(a, { type: 'system', subtype: 'away_summary', content })
+      disk(a)
+      expect(snapshot(a).session).toMatchObject({ summary: content, summary_source: 'auto' })
+    }
   })
 
   it('repairs late titles on another session’s Stop without re-archiving usage or touching other agents', () => {
