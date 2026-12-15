@@ -21,6 +21,7 @@ import { parseZcodeHook } from './agents/zcode/hooks'
 import { parseKimiHook } from './agents/kimi/hooks'
 import { hydrateKimi } from './agents/kimi/session'
 import { runAntigravityHook } from './agents/antigravity/hooks'
+import { applyAntigravityTitles } from './agents/antigravity/titles'
 import { detectHost } from './shared/collectors/identity'
 import { ingestEvents, replayPending } from './shared/collectors/ingest-event'
 import type { CollectorEvent, Host } from './shared/collectors/types'
@@ -159,6 +160,7 @@ const hookParsers = {
 
 async function withCollectorWriter(
   action: (write: ReturnType<typeof createWriter>['writeSession']) => Promise<void>,
+  events: readonly CollectorEvent[] = [],
 ): Promise<void> {
   let db: ReturnType<typeof openDatabase> | undefined
   let writer: ReturnType<typeof createWriter> | undefined
@@ -166,6 +168,7 @@ async function withCollectorWriter(
     await action(data => {
       db ??= openDatabase({ busyTimeoutMs: 100 })
       writer ??= createWriter(db)
+      if (data.agentName === 'antigravity') applyAntigravityTitles(db, data, events)
       return writer.writeSession(data)
     })
   } finally {
@@ -185,7 +188,7 @@ async function runHookMode(requestedHost: string): Promise<void> {
   const home = collectorHome()
   const archive = (events: CollectorEvent[]) => withCollectorWriter(async write => {
     await ingestEvents(events, { home, hydrate, write })
-  })
+  }, events)
   if (host === 'antigravity') return runAntigravityHook(input, home, archive)
   const events = await hookParsers[host](input, Date.now())
   if (!events.length) fail(`invalid ${host} hook payload`)

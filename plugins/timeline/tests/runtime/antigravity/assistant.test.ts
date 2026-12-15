@@ -112,6 +112,82 @@ describe('Antigravity Desktop assistant hooks from the installed manifest', () =
     expect(result.stdout).toBe('{}\n')
   }
 
+  function summaries() {
+    const db = new DatabaseSync(path.join(home, '.gemini', 'antigravity', 'conversation_summaries.db'))
+    db.exec(`
+      CREATE TABLE conversation_summaries (
+        conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL,
+        parent_conversation_id TEXT NOT NULL DEFAULT '', nesting_depth INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE conversation_parents (conversation_id TEXT PRIMARY KEY, parent_id TEXT NOT NULL);
+    `)
+    return db
+  }
+
+  it('uses Desktop titles by ID and refreshes late names without replaying old turns', async () => {
+    const time = Date.now() - 1000
+    const full = transcript(A).replace('transcript.jsonl', 'transcript_full.jsonl')
+    writeTranscript(full, user(1, time, 'Question A'), response(2, time + 1))
+    writeTranscript(transcript(B), user(1, time, 'Question B'), response(2, time + 1))
+    const host = summaries()
+    try {
+      const save = host.prepare('INSERT OR REPLACE INTO conversation_summaries (conversation_id, title) VALUES (?, ?)')
+      save.run(A, '')
+      save.run(B, 'B title')
+      await hook(A, 'Stop', 'Question A', { transcriptPath: full })
+      const db = new DatabaseSync(path.join(ohmyc, 'timeline.db'), { readOnly: true })
+      try {
+        const row = (id: string) => db.prepare('SELECT * FROM sessions WHERE session_id = ?')
+          .get('antigravity:' + id.toUpperCase())
+        const usage = () => db.prepare('SELECT * FROM token_usage_events WHERE session_id = ?')
+          .all('antigravity:' + A.toUpperCase())
+        const a = row(A)
+        const before = usage()
+        expect(a).toMatchObject({ summary: 'Question A', summary_source: 'first_message' })
+        expect(before).toHaveLength(1)
+        save.run(A, 'Late title')
+        await hook(B, 'Stop', 'Question B')
+        expect(row(B)).toMatchObject({ summary: 'B title', summary_source: 'auto' })
+        expect(row(A)).toEqual({ ...a, summary: 'Late title', summary_source: 'auto' })
+        save.run(A, 'Renamed A')
+        await hook(B, 'Stop', 'Question B')
+        expect(row(A)).toEqual({ ...a, summary: 'Renamed A', summary_source: 'auto' })
+        expect(usage()).toEqual(before)
+        host.exec('DROP TABLE conversation_summaries')
+        await hook(A, 'Stop', 'Question A', { transcriptPath: full })
+        expect(row(A)).toMatchObject({ summary: 'Renamed A', summary_source: 'auto' })
+      } finally {
+        db.close()
+      }
+    } finally {
+      host.close()
+    }
+  })
+
+  it('never takes Desktop names for child conversations or CLI transcripts', async () => {
+    const time = Date.now() - 1000
+    const cli = transcript(B, 'antigravity-cli')
+    writeTranscript(transcript(A), user(1, time, 'Child'))
+    writeTranscript(cli, user(1, time, 'CLI'))
+    const host = summaries()
+    try {
+      host.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, 1)').run(A, 'Child name', B)
+      host.prepare('INSERT INTO conversation_summaries (conversation_id, title) VALUES (?, ?)').run(B, 'Desktop name')
+    } finally {
+      host.close()
+    }
+    await hook(B, 'Stop', 'CLI', { transcriptPath: cli })
+    await hook(A, 'Stop', 'Child', { rootConversationId: B })
+    const db = new DatabaseSync(path.join(ohmyc, 'timeline.db'), { readOnly: true })
+    try {
+      expect(db.prepare('SELECT summary FROM sessions ORDER BY session_id').all()).toEqual([
+        { summary: 'Child' }, { summary: 'CLI' },
+      ])
+    } finally {
+      db.close()
+    }
+  })
+
   it('sends matching v1 frames once per turn, while archiving historical token steps', async () => {
     await listen()
     const time = Date.now() - 1000
