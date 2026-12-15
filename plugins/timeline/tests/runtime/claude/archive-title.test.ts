@@ -79,6 +79,32 @@ describe('built Claude archive titles', () => {
     expect(current(host)).toBe('Renamed')
   })
 
+  it('recovers an archived user name after a gap without overriding a newer local rename', () => {
+    const host = { nameSource: 'derived', name: 'project-1' }
+    registry(a, 'user', 'Manual')
+    disk(a)
+    registry(a, host.nameSource, host.name)
+    vi.stubEnv('OHMYC_HOME', join(home, 'unavailable'))
+    append(a, { type: 'ai-title', aiTitle: 'AI' })
+    const current = paneTitle(a, file(a))
+    expect(current(host)).toBe('AI')
+    vi.stubEnv('OHMYC_HOME', env.OHMYC_HOME)
+    expect.soft(current(host)).toBe('Manual')
+    expect.soft(current(host)).toBe('Manual')
+    expect(current({ nameSource: 'user', name: 'Live' })).toBe('Live')
+    append(a, { type: 'system', content: 'More activity' })
+    disk(a)
+    expect(snapshot(a).session?.summary).toBe('Manual')
+    expect.soft(current(host)).toBe('Live')
+
+    vi.stubEnv('OHMYC_HOME', join(home, 'unavailable'))
+    append(a, { type: 'custom-title', customTitle: 'Local' })
+    const renamed = paneTitle(a, file(a))
+    expect(renamed(host)).toBe('Local')
+    vi.stubEnv('OHMYC_HOME', env.OHMYC_HOME)
+    expect(renamed(host)).toBe('Local')
+  })
+
   it('matches a fresh archive after an in-place title rewrite and another turn', () => {
     function rewrite(customTitle: string, input: number) {
       writeFileSync(file(a), '')
