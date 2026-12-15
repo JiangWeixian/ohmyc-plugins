@@ -24,7 +24,7 @@ import { parseKimiHook } from './agents/kimi/hooks'
 import { hydrateKimi, kimiTitles } from './agents/kimi/session'
 import { runAntigravityHook } from './agents/antigravity/hooks'
 import { antigravityTitles, desktopStop } from './agents/antigravity/titles'
-import { object } from './shared/payload'
+import { object, text } from './shared/payload'
 import { detectHost, sessionKey } from './shared/collectors/identity'
 import { ingestEvents, replayPending } from './shared/collectors/ingest-event'
 import { applyCollectorTitles, type TitleReader } from './shared/collectors/titles'
@@ -174,6 +174,7 @@ async function withCollectorWriter(
   action: (write: ReturnType<typeof createWriter>['writeSession']) => Promise<void>,
   source?: CollectorEvent,
   refresh = false,
+  hookTitle?: string,
 ): Promise<void> {
   let db: ReturnType<typeof openDatabase> | undefined
   let writer: ReturnType<typeof createWriter> | undefined
@@ -184,8 +185,9 @@ async function withCollectorWriter(
       if (data.agentName) {
         const current = source && sessionKey(source.agent, source.nativeSessionId) === data.sessionId
         const sync = Boolean(current && refresh)
-        const read = sync || !source ? titleReaders[data.agentName] : undefined
-        applyCollectorTitles(db, data, read, sync, current ? source.title : undefined)
+        const fallback = current ? hookTitle : undefined
+        const read = sync || !source || fallback ? titleReaders[data.agentName] : undefined
+        applyCollectorTitles(db, data, read, sync, fallback)
       }
       return writer.writeSession(data)
     })
@@ -210,7 +212,7 @@ async function runHookMode(requestedHost: string): Promise<void> {
       : events.some(event => event.needsHydration && !event.unresolvedParent)
     return withCollectorWriter(async write => {
       await ingestEvents(events, { home, hydrate, write })
-    }, events[0], refresh)
+    }, events[0], refresh, host === 'kimi' ? text(object(input)?.session_title) : undefined)
   }
   if (host === 'antigravity') return runAntigravityHook(input, home, archive)
   const events = await hookParsers[host](input, Date.now())

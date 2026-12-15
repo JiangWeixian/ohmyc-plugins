@@ -122,8 +122,12 @@ function sessionIndex(raw: string) {
   return entries
 }
 
+function sessionTitle(state: Record<string, unknown>) {
+  return state.titleKind === 'replaceable' ? null : text(state.title)?.trim()
+}
+
 export function kimiTitles(sessions: ReadonlyMap<string, string>) {
-  const titles = new Map<string, string>()
+  const titles = new Map<string, string | null>()
   const home = process.env.KIMI_CODE_HOME ?? path.join(os.homedir(), '.kimi-code')
   let root, entries
   try {
@@ -143,8 +147,9 @@ export function kimiTitles(sessions: ReadonlyMap<string, string>) {
       const file = path.join(actual, 'state.json')
       if (!lstatSync(file).isFile()) continue
       const state = object(JSON.parse(readFileSync(file, 'utf8')))
-      const title = text(state?.title)?.trim()
-      if (state?.id === id && state.titleKind !== 'replaceable' && title) titles.set(id, title)
+      if (state?.id !== id) continue
+      const title = sessionTitle(state)
+      if (title !== undefined) titles.set(id, title)
     } catch { continue }
   }
   return titles
@@ -191,7 +196,7 @@ export async function hydrateKimi(
     const hasChildren = agents && Object.keys(agents).some(agent => agent !== 'main')
     return kimiEvent(id, observedAt, {
       ...facts, sourceAt: Math.max(event.sourceAt ?? 0, wire.mtimeMs),
-      title: text(metadata.title), transcriptPath: actualWire, fileSize: wire.size,
+      title: sessionTitle(metadata) ?? undefined, transcriptPath: actualWire, fileSize: wire.size,
       usage: event.usage ? { ...event.usage, status: hasChildren && event.usage.status === 'complete' ? 'partial' : event.usage.status } : undefined,
     })
   })

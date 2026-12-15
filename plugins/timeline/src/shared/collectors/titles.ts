@@ -1,7 +1,7 @@
 import type { ParsedSessionData, SqliteDatabase } from '@ohmyc/timeline'
 import { object, text } from '../payload'
 
-export type TitleReader = (sessions: ReadonlyMap<string, string>) => Map<string, string>
+export type TitleReader = (sessions: ReadonlyMap<string, string>) => ReadonlyMap<string, string | null>
 
 export function sqliteTitles(
   sessions: ReadonlyMap<string, string>,
@@ -63,14 +63,16 @@ export function applyCollectorTitles(
     })()
   }
 
-  let title = titles?.get(id) ?? hookTitle
+  const hostTitle = titles?.get(id)
+  let title = hostTitle
   if (!title) {
     const previous = db.prepare(`
       SELECT summary FROM sessions
       WHERE session_id = ? AND agent_name = ? AND summary_source = 'auto'
     `).get(data.sessionId, data.agentName)
     const saved = text(object(previous)?.summary)?.trim()
-    if (saved !== '(untitled session)') title = saved
+    if (saved && saved !== '(untitled session)') title = saved
+    else if (hostTitle === undefined) title = hookTitle
   }
   if (title) {
     data.summary = title
