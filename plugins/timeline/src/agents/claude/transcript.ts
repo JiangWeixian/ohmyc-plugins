@@ -1,7 +1,7 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
 import type { TurnOrder } from '../../shared/assistant/wire'
-import { object, type Payload } from '../../shared/payload'
+import { object, text, type Payload } from '../../shared/payload'
 
 const TAIL_BYTES = 8 * 1024 * 1024
 
@@ -39,6 +39,32 @@ export function transcriptAt(file: string, offset?: number) {
 
 function mainRow(row: Payload, sessionId: string) {
   return row.sessionId === sessionId && !row.isSidechain
+}
+
+export function sessionTitle(
+  rows: Payload[],
+  sessionId: string,
+  host: Payload,
+  known: { custom?: string; ai?: string } = {},
+) {
+  for (const row of rows) {
+    if (!mainRow(row, sessionId) || row.agentId || row.agent_id) continue
+    if (row.type === 'custom-title') known.custom = text(row.customTitle)?.trim() ?? known.custom
+    if (row.type === 'ai-title') known.ai = text(row.aiTitle)?.trim() ?? known.ai
+  }
+  const name = text(host.name)?.trim()
+  if (host.nameSource === 'user' && name) known.custom = name
+  return known.custom ?? known.ai ?? name
+}
+
+export function paneTitle(sessionId: string, file?: string) {
+  const known = {}
+  let offset: number | undefined
+  return (host: Payload) => {
+    const chunk = file ? transcriptAt(file, offset) : undefined
+    offset = chunk?.offset
+    return sessionTitle(chunk?.rows ?? [], sessionId, host, known)
+  }
 }
 
 export function promptTurn(rows: Payload[], sessionId: string, promptId: string): TurnOrder | undefined {

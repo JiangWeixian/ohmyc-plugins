@@ -7,8 +7,8 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { assistantSocketPath, encodeAssistantFrame, sendAssistantEvents, type TurnOutcome } from '../../shared/assistant/wire'
 import { locateTmuxPane, tmuxPaneFromEnv, type TmuxPane } from '../../shared/assistant/tmux'
-import { object, type Payload } from '../../shared/payload'
-import { pendingTool, promptTurn, stopProgress, toolDecision, transcriptAt } from './transcript'
+import { object, text, type Payload } from '../../shared/payload'
+import { paneTitle, pendingTool, promptTurn, sessionTitle, stopProgress, toolDecision, transcriptAt } from './transcript'
 
 const script = fileURLToPath(import.meta.url)
 const registry = path.join(process.env.CLAUDE_CONFIG_DIR || path.join(homedir(), '.claude'), 'sessions')
@@ -20,11 +20,12 @@ type Session = {
   pid: number
   startedAt: number
   cwd?: string
-  title?: string
+  name?: string
+  nameSource?: string
 }
 type Prompt = Session & { file: string; promptId: string }
 type Stop = Prompt & { kind: 'stop'; offset: number }
-type Binding = Session & { kind: 'bind'; locator: TmuxPane }
+type Binding = Session & { kind: 'bind'; locator: TmuxPane; file?: string }
 type Permission = Session & {
   kind: 'permission'
   file: string
@@ -82,12 +83,14 @@ function write(socket: Socket, event: object): Promise<boolean> {
 async function finishHook(info: Prompt, outcome: TurnOutcome, occurredAtMs: number) {
   const deadline = Date.now() + 1500
   do {
-    const order = promptTurn(transcriptAt(info.file)?.rows ?? [], info.key.sessionId, info.promptId)
+    const rows = transcriptAt(info.file)?.rows ?? []
+    const order = promptTurn(rows, info.key.sessionId, info.promptId)
     if (order) {
+      const title = sessionTitle(rows, info.key.sessionId, current(info) ?? info)
       return sendAssistantEvents(endpoint, [{
         type: 'turnFinished',
         eventId: `claude:finish:${info.key.sessionId}:${order.turnId}`,
-        key: info.key, turnOrder: order, title: info.title, cwd: info.cwd, outcome, occurredAtMs,
+        key: info.key, turnOrder: order, title, cwd: info.cwd, outcome, occurredAtMs,
       }], 400)
     }
     await delay(125)
@@ -159,19 +162,21 @@ async function watchPermission(info: Permission) {
 }
 
 async function bindPane(info: Binding) {
+  const title = paneTitle(info.key.sessionId, info.file)
   let socket
   let refresh = 0
   try {
-    for (let host = current(info); host; host = current(info)) {
+    while (current(info)) {
       if (!socket || socket.destroyed) {
         socket = await openAssistant()
         refresh = 0
       }
       if (socket && Date.now() >= refresh) {
         const locator = (await locateTmuxPane(info.locator, info.pid))?.locator
-        if (!locator || !current(info)) return
+        const host = current(info)
+        if (!locator || !host) return
         await write(socket, { type: 'clientBound', eventId: `claude:bind:${info.pid}:${locator.boundAtMs}`,
-          key: info.key, cwd: info.cwd, title: host.name, locator, occurredAtMs: locator.boundAtMs })
+          key: info.key, cwd: info.cwd, title: title(host), locator, occurredAtMs: locator.boundAtMs })
         refresh = Date.now() + 5000
       }
       await delay(1000)
@@ -199,16 +204,18 @@ function hook(input: Payload) {
   const info: Session = {
     key: { agent: 'claude', sessionId }, pid, startedAt: host.startedAt,
     cwd: typeof input.cwd === 'string' ? input.cwd : undefined,
-    title: typeof host.name === 'string' ? host.name : undefined,
+    name: text(host.name), nameSource: text(host.nameSource),
   }
+  const supplied = input.transcript_path
+  const file = typeof supplied === 'string' && path.isAbsolute(supplied) && path.basename(supplied) === sessionId + '.jsonl'
+    ? supplied : undefined
   if (input.hook_event_name === 'SessionStart') {
     if (typeof input.source !== 'string' || !['startup', 'resume', 'clear'].includes(input.source)) return
     const locator = tmuxPaneFromEnv(process.env)
-    if (locator) detach({ ...info, kind: 'bind', locator })
+    if (locator) detach({ ...info, kind: 'bind', locator, file })
     return
   }
-  const file = input.transcript_path
-  if (typeof file !== 'string' || !path.isAbsolute(file) || path.basename(file) !== sessionId + '.jsonl') return
+  if (!file) return
   const promptId = input.prompt_id
   if (typeof promptId !== 'string' || !uuid.test(promptId)) return
   if (input.hook_event_name === 'StopFailure' || input.hook_event_name === 'Interrupt') {
