@@ -323,6 +323,20 @@ function connectAssistantSocket(options = {}) {
   };
 }
 
+// src/agents/opencode/title.ts
+var defaultTitlePattern = /^(?:New session|Child session) - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+function isDefaultSessionTitle(title) {
+  return !title?.trim() || defaultTitlePattern.test(title);
+}
+async function renamedRootTitle(ctx, sessionID) {
+  const info = await ctx.session.get({ sessionID });
+  if (info.id !== sessionID || info.parentID || info.location.directory !== ctx.location.directory)
+    return;
+  const title = info.title?.trim();
+  if (!isDefaultSessionTitle(title))
+    return title;
+}
+
 // src/agents/opencode/assistant.ts
 var serverID = randomUUID();
 function knownRequests(raw) {
@@ -355,6 +369,7 @@ function createOpenCodeAssistant(ctx, options) {
   const restore = ctx.storage.get(requestsKey).then(knownRequests, () => new Map);
   const roots = new Map;
   const turns = new Map;
+  const renameSeq = new Map;
   const remember = (cache, key, value) => {
     cache.delete(key);
     cache.set(key, value);
@@ -443,6 +458,22 @@ function createOpenCodeAssistant(ctx, options) {
     if (event.location && (event.location.directory !== ctx.location.directory || ("workspaceID" in event.location) && event.location.workspaceID !== ctx.location.workspaceID))
       return;
     const type = event.type;
+    if (type === "session.renamed") {
+      const { sessionID: sessionID2 } = event.data;
+      const { seq: seq2 } = event.durable;
+      if (!wire.connected() || seq2 <= (renameSeq.get(sessionID2) ?? -1))
+        return;
+      const title = await renamedRootTitle(ctx, sessionID2);
+      if (title && wire.send({
+        type: "metadataUpdated",
+        eventId: event.id,
+        key: opencodeKey(sessionID2),
+        title,
+        occurredAtMs: Math.trunc(event.created)
+      }))
+        remember(renameSeq, sessionID2, seq2);
+      return;
+    }
     if (type === "permission.asked" || type === "permission.replied") {
       const requests = await restore;
       if (!event.location) {
@@ -544,12 +575,6 @@ function createOpenCodeAssistant(ctx, options) {
   };
 }
 
-// src/agents/opencode/title.ts
-var defaultTitlePattern = /^(?:New session|Child session) - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-function isDefaultSessionTitle(title) {
-  return !title?.trim() || defaultTitlePattern.test(title);
-}
-
 // src/agents/opencode/v2.ts
 var checkpointEvents = new Set([
   "session.inbox.delivered",
@@ -619,11 +644,8 @@ function createOpenCodeV2Runtime(ctx, deps) {
   };
   async function checkpoint(sessionID, options = {}) {
     if (options.renamed) {
-      const info = await ctx.session.get({ sessionID });
-      const title = info.title?.trim();
-      if (info.id !== sessionID || info.parentID || info.location.directory !== ctx.location.directory)
-        return;
-      if (!title || isDefaultSessionTitle(title))
+      const title = await renamedRootTitle(ctx, sessionID);
+      if (!title)
         return;
       deps.updateTitle(sessionID, title);
       const previous = await saved(sessionID);

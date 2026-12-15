@@ -1,6 +1,6 @@
 // src/agents/claude/assistant.ts
 import { spawn } from "node:child_process";
-import { readFileSync as readFileSync2, statSync } from "node:fs";
+import { readFileSync as readFileSync2, statSync as statSync2 } from "node:fs";
 import { createConnection as createConnection2 } from "node:net";
 import path3 from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -89,16 +89,17 @@ function presence(pid) {
 }
 
 // src/agents/claude/transcript.ts
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, fstatSync, openSync, readSync, statSync } from "node:fs";
+import { dirname, join as join2 } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 var TAIL_BYTES = 8 * 1024 * 1024;
-function transcriptAt(file, offset, tailBytes = TAIL_BYTES) {
+function transcriptAt(file, offset) {
   let fd;
   try {
     fd = openSync(file, "r");
     const stat = fstatSync(fd);
     if (!stat.isFile()) return;
-    const start = offset ?? Math.max(0, stat.size - tailBytes);
+    const start = offset ?? Math.max(0, stat.size - TAIL_BYTES);
     const size = stat.size - start;
     if (size < 0 || size > TAIL_BYTES) return;
     const buffer = Buffer.alloc(size);
@@ -136,8 +137,27 @@ function sessionTitle(rows, sessionId, host, known = {}) {
   if (host.nameSource === "user" && name) known.custom = name;
   return known.custom ?? known.ai ?? name;
 }
+function titleBeforeTail(sessionId, file) {
+  let db;
+  try {
+    if (!file || statSync(file).size <= TAIL_BYTES) return {};
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    db = new DatabaseSync(join2(dirname(assistantSocketPath()), "timeline.db"), { readOnly: true });
+    const row = db.prepare(`
+      SELECT value FROM meta JOIN sessions ON key = agent_name || ':title:' || session_id
+      WHERE session_id = ? AND transcript_path = ? AND agent_name IN ('claude', 'claude-cli')
+    `).get(sessionId, file);
+    if (typeof row?.value !== "string") return {};
+    const state = object(JSON.parse(row.value));
+    return { custom: text(state?.custom), ai: text(state?.ai) };
+  } catch {
+    return {};
+  } finally {
+    db?.close();
+  }
+}
 function paneTitle(sessionId, file) {
-  const known = {};
+  const known = titleBeforeTail(sessionId, file);
   let offset;
   return (host) => {
     const chunk = file ? transcriptAt(file, offset) : void 0;
@@ -238,7 +258,8 @@ async function finishHook(info, outcome, occurredAtMs) {
     const rows = transcriptAt(info.file)?.rows ?? [];
     const order = promptTurn(rows, info.key.sessionId, info.promptId);
     if (order) {
-      const title = sessionTitle(rows, info.key.sessionId, current(info) ?? info);
+      const known = titleBeforeTail(info.key.sessionId, info.file);
+      const title = sessionTitle(rows, info.key.sessionId, current(info) ?? info, known);
       return sendAssistantEvents(endpoint, [{
         type: "turnFinished",
         eventId: `claude:finish:${info.key.sessionId}:${order.turnId}`,
@@ -396,7 +417,7 @@ function hook(input) {
       outcome: input.hook_event_name === "Interrupt" ? "interrupted" : "failed"
     });
   } else if (input.hook_event_name === "Stop") {
-    detach({ ...info, kind: "stop", file, promptId, offset: statSync(file).size });
+    detach({ ...info, kind: "stop", file, promptId, offset: statSync2(file).size });
   } else if (input.hook_event_name === "PermissionRequest" && host.status === "waiting" && host.waitingFor === "permission prompt" && typeof input.tool_name === "string" && typeof host.statusUpdatedAt === "number" && Number.isSafeInteger(host.statusUpdatedAt)) {
     const transcript = transcriptAt(file);
     if (!transcript) return;
