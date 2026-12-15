@@ -1,0 +1,65 @@
+import { Database } from 'bun:sqlite'
+import path from 'node:path'
+
+const plugin = (await import(path.resolve(import.meta.dirname, '../../../dist/index.js'))).default
+const location = { directory: '/workspace/project' }
+const db = new Database(path.join(process.env.OHMYC_HOME!, 'timeline.db'))
+const storage = new Map<string, unknown>()
+const titles = new Map<string, string>()
+const messages = [
+  { type: 'user', id: 'msg_1', text: 'First prompt', time: { created: 10 } },
+  { type: 'assistant', id: 'msg_2', time: { created: 20, completed: 30 }, model: { id: 'test' },
+    tokens: { input: 100, output: 20, reasoning: 5, cache: { read: 10, write: 2 } }, content: [] },
+]
+
+async function emit(sessionID: string, type: string, title?: string) {
+  if (title !== undefined) titles.set(sessionID, title)
+  const dispose = await plugin.setup({
+    location,
+    session: {
+      hook: async () => {},
+      get: async ({ sessionID: id }: { sessionID: string }) => ({
+        id, title: titles.get(id), parentID: id === 'child' ? 'A' : undefined, location,
+        time: { created: 1, updated: 30 },
+      }),
+      context: async () => sessionID === 'new' ? [] : messages,
+    },
+    storage: {
+      get: async (key: string) => structuredClone(storage.get(key)),
+      set: async (key: string, value: unknown) => storage.set(key, structuredClone(value)),
+    },
+    event: {
+      async *subscribe() {
+        yield { id: 'evt', created: 30, durable: { seq: 1 }, type, location, data: { sessionID, title } }
+      },
+    },
+  })
+  await dispose()
+}
+
+const snapshot = () => ({
+  rows: db.query('SELECT * FROM sessions ORDER BY session_id').all(),
+  usage: db.query('SELECT * FROM token_usage_events ORDER BY session_id').all(),
+})
+await emit('A', 'session.execution.succeeded')
+await emit('B', 'session.execution.succeeded', 'B title')
+await emit('C', 'session.execution.succeeded', 'Other agent')
+db.exec("UPDATE sessions SET agent_name = 'codex' WHERE session_id = 'C'")
+db.exec('UPDATE sessions SET ended_at = 30, duration_ms = 29, ingested_at = 31')
+const initial = snapshot()
+await emit('A', 'session.renamed', 'Generated title')
+const generated = snapshot()
+await emit('child', 'session.renamed', 'Child title')
+await emit('A', 'session.renamed', 'Manual title')
+await emit('new', 'session.renamed', 'No turns yet')
+const renamed = snapshot()
+titles.delete('A')
+await emit('A', 'session.execution.succeeded')
+const missing = snapshot()
+storage.clear()
+await emit('B', 'session.renamed', 'After restart')
+await emit('C', 'session.renamed', 'Wrong agent')
+const restarted = snapshot()
+await emit('B', 'session.execution.succeeded', 'Renamed while offline')
+console.log(JSON.stringify({ initial, generated, renamed, missing, restarted, resumed: snapshot() }))
+db.close()
