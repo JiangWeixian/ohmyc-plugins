@@ -544,6 +544,12 @@ function createOpenCodeAssistant(ctx, options) {
   };
 }
 
+// src/agents/opencode/title.ts
+var defaultTitlePattern = /^(?:New session|Child session) - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+function isDefaultSessionTitle(title) {
+  return !title?.trim() || defaultTitlePattern.test(title);
+}
+
 // src/agents/opencode/v2.ts
 var checkpointEvents = new Set([
   "session.inbox.delivered",
@@ -612,6 +618,19 @@ function createOpenCodeV2Runtime(ctx, deps) {
     await ctx.storage.set(key(id), JSON.parse(JSON.stringify(snapshot)));
   };
   async function checkpoint(sessionID, options = {}) {
+    if (options.renamed) {
+      const info = await ctx.session.get({ sessionID });
+      const title = info.title?.trim();
+      if (info.id !== sessionID || info.parentID || info.location.directory !== ctx.location.directory)
+        return;
+      if (!title || isDefaultSessionTitle(title))
+        return;
+      deps.updateTitle(sessionID, title);
+      const previous = await saved(sessionID);
+      if (previous)
+        await save(sessionID, { ...previous, info: { ...previous.info, title } });
+      return;
+    }
     if (options.compactionFailed)
       compacting.delete(sessionID);
     const loaded = new Map;
@@ -660,7 +679,14 @@ function createOpenCodeV2Runtime(ctx, deps) {
           skillMessages.set(message.id, { id: message.id, names });
       }
       const snapshot2 = {
-        info: { id: info.id, parentID: info.parentID, title: info.title, time: info.time, model: info.model, directory: info.location.directory },
+        info: {
+          id: info.id,
+          parentID: info.parentID,
+          title: isDefaultSessionTitle(info.title) ? previous?.info.title : info.title?.trim(),
+          time: info.time,
+          model: info.model,
+          directory: info.location.directory
+        },
         messages: [...messages.values()],
         historyIDs: [...new Set([...prefix, ...context.filter((message) => message.type !== "compaction" || message.status !== "running").map((message) => message.id)])],
         skillMessages: [...skillMessages.values()],
@@ -707,6 +733,8 @@ function createOpenCodeV2Runtime(ctx, deps) {
     if (options.compacting)
       compacting.add(sessionID);
     if (!complete) {
+      if (!snapshot.deleted && root.info.title)
+        deps.updateTitle(rootID, root.info.title);
       deps.log("warn", "OpenCode v2 history incomplete; preserving existing Timeline statistics", { sessionID: rootID });
       return;
     }
@@ -726,6 +754,7 @@ function createOpenCodeV2Runtime(ctx, deps) {
       if (!data?.sessionID)
         return Promise.resolve();
       return enqueue(data.sessionID, {
+        renamed: event.type === "session.renamed",
         deleted: event.type === "session.deleted",
         compactionFailed: event.type === "session.compaction.failed"
       });
@@ -809,9 +838,32 @@ function ensureSchema(db) {
     transaction: (fn) => () => db.transaction(fn).immediate()
   });
 }
-var defaultTitlePattern = /^(?:New session|Child session) - \d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-function isDefaultSessionTitle(title) {
-  return !title?.trim() || defaultTitlePattern.test(title);
+function createOpenCodeWriter(db) {
+  const writer = createWriter(db);
+  return {
+    writeSession(data) {
+      if (data.summarySource === "first_message" || data.summary === "(untitled session)") {
+        const saved = db.query(`
+          SELECT summary FROM sessions
+          WHERE session_id = ? AND agent_name = 'opencode' AND summary_source = 'auto'
+        `).get(data.sessionId)?.summary;
+        if (saved && saved !== "(untitled session)" && !isDefaultSessionTitle(saved)) {
+          return writer.writeSession({ ...data, summary: saved, summarySource: "auto" });
+        }
+      }
+      return writer.writeSession(data);
+    },
+    hasExistingSession: (id) => Boolean(db.query("SELECT 1 FROM sessions WHERE session_id = ?").get(id)),
+    updateTitle(id, title) {
+      if (isDefaultSessionTitle(title))
+        return;
+      db.query(`
+        UPDATE sessions SET summary = ?, summary_source = 'auto'
+        WHERE session_id = ? AND agent_name = 'opencode'
+          AND (summary IS NOT ? OR summary_source <> 'auto')
+      `).run(title, id, title);
+    }
+  };
 }
 function keyed(sessionId, id) {
   return `${sessionId}:${id}`;
@@ -838,7 +890,6 @@ function createAccumulator(sessionId, project = "unknown") {
     liveRootMetadataFields: new Set,
     legacySkills: new Set,
     dirty: false,
-    persisted: false,
     checkpointPending: false,
     hydrated: false
   };
@@ -941,7 +992,6 @@ function createEventHandler(deps) {
     acc.endedAt = Date.now();
     try {
       deps.writer.writeSession(toParsedSessionData(acc));
-      acc.persisted = true;
       acc.dirty = false;
       acc.checkpointPending = false;
       return true;
@@ -1112,8 +1162,8 @@ function createEventHandler(deps) {
       if (source === "live")
         acc.liveRootMetadataFields.add(field);
     }
-    if (info.title !== undefined)
-      assign("title", String(info.title));
+    if (!isDefaultSessionTitle(info.title))
+      assign("title", info.title.trim());
     if (info.time?.created !== undefined)
       assign("startedAt", Number(info.time.created));
     if (info.time?.updated !== undefined)
@@ -1122,7 +1172,6 @@ function createEventHandler(deps) {
       assign("sessionModel", String(info.model.id));
     else if (info.modelID)
       assign("sessionModel", String(info.modelID));
-    acc.dirty = true;
   }
   function collectHydratedNodes(tree) {
     const nodes = [];
@@ -1169,7 +1218,6 @@ function createEventHandler(deps) {
     for (const skill of source.legacySkills)
       target.legacySkills.add(skill);
     target.dirty ||= source.dirty;
-    target.persisted ||= source.persisted;
     target.checkpointPending ||= source.checkpointPending;
   }
   function clearSessionTombstones(acc, sessionID) {
@@ -1207,6 +1255,7 @@ function createEventHandler(deps) {
     if (observedSessionID !== rootSessionID)
       childToParent.set(observedSessionID, rootSessionID);
     applyRootMetadata(acc, tree.info, "hydrated");
+    acc.dirty = true;
     for (const { sessionID, node } of nodes) {
       for (const message of node.messages)
         putMessageSnapshot(acc, sessionID, message.info, "hydrated");
@@ -1245,12 +1294,14 @@ function createEventHandler(deps) {
     });
     return hydration;
   }
-  function routeAndEnqueue(sessionID, work) {
+  function routeAndEnqueue(sessionID, work, metadataOnly = false) {
     let queued = Promise.resolve();
     const routed = routingTail.catch(() => {
       return;
     }).then(async () => {
-      const rootID = await ensureRootRoute(sessionID);
+      const known = getRootSessionID(sessionID);
+      const skipHydrationForArchivedUpdate = metadataOnly && !rootSessionIds.has(known) && !sessions.get(known)?.checkpointPending && deps.writer.hasExistingSession(known);
+      const rootID = skipHydrationForArchivedUpdate ? known : await ensureRootRoute(sessionID);
       queued = enqueue(rootID, () => work(rootID));
     });
     routingTail = routed.catch(() => {
@@ -1284,7 +1335,12 @@ function createEventHandler(deps) {
       const sessionID = getEventSessionID(event);
       if (!sessionID)
         return Promise.resolve();
-      const parentID = event.type === "session.created" ? event.properties?.info?.parentID : undefined;
+      const info = event.properties?.info;
+      if (event.type === "session.updated" && (info?.parentID || info?.id && info.id !== sessionID)) {
+        return Promise.resolve();
+      }
+      const metadataOnly = event.type === "session.updated" && info?.id === sessionID;
+      const parentID = event.type === "session.created" ? info?.parentID : undefined;
       if (parentID) {
         const rootParentID = getRootSessionID(parentID);
         childToParent.set(sessionID, rootParentID);
@@ -1302,16 +1358,15 @@ function createEventHandler(deps) {
           switch (event.type) {
             case "session.created":
             case "session.updated": {
-              const info = event.properties?.info;
-              let titleChanged = false;
-              if (!isChild(sessionID)) {
-                titleChanged = info?.title !== undefined && String(info.title) !== acc.title && !isDefaultSessionTitle(String(info.title));
-                if (info)
-                  applyRootMetadata(acc, info, "live");
+              if (info && !isChild(sessionID)) {
+                applyRootMetadata(acc, info, "live");
+                if (!metadataOnly)
+                  acc.dirty = true;
+                else if (!acc.checkpointPending && info.title?.trim())
+                  deps.writer.updateTitle(sessionID, info.title.trim());
               }
-              if (event.type === "session.updated" && (acc.checkpointPending || acc.persisted && titleChanged)) {
+              if (event.type === "session.updated" && acc.checkpointPending)
                 await checkpoint(acc);
-              }
               break;
             }
             case "session.idle": {
@@ -1352,8 +1407,8 @@ function createEventHandler(deps) {
               break;
             }
             case "message.updated": {
-              const info = event.properties?.info || event.properties?.message;
-              putMessageSnapshot(acc, sessionID, info);
+              const info2 = event.properties?.info || event.properties?.message;
+              putMessageSnapshot(acc, sessionID, info2);
               break;
             }
             case "message.part.updated": {
@@ -1417,7 +1472,7 @@ function createEventHandler(deps) {
         } catch (error) {
           deps.log("error", "Event handler error", { error: error instanceof Error ? error.message : String(error) });
         }
-      });
+      }, metadataOnly);
     },
     toolExecuteBefore: async (hookInput, hookOutput) => {
       try {
@@ -1489,7 +1544,7 @@ var TimelinePlugin = async (input) => {
   let writer;
   try {
     db = ensureDb();
-    writer = createWriter(db);
+    writer = createOpenCodeWriter(db);
   } catch (error) {
     log("error", "Database init failed", { error: error instanceof Error ? error.message : String(error) });
     return {};
@@ -1503,10 +1558,11 @@ var TimelinePlugin = async (input) => {
 };
 async function setupOpenCodeV2(ctx) {
   const db = ensureDb();
-  const writer = createWriter(db);
+  const writer = createOpenCodeWriter(db);
   const runtime = createOpenCodeV2Runtime(ctx, {
     log,
-    hasExistingSession: (id) => Boolean(db.query("SELECT 1 FROM sessions WHERE session_id = ?").get(id)),
+    hasExistingSession: writer.hasExistingSession,
+    updateTitle: writer.updateTitle,
     writeTree: async (tree) => {
       const handler = createEventHandler({
         project: path3.basename(tree.info.directory),

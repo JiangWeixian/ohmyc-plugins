@@ -1,8 +1,7 @@
 // src/agents/claude/assistant.ts
 import { spawn } from "node:child_process";
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync as readFileSync2, statSync } from "node:fs";
 import { createConnection as createConnection2 } from "node:net";
-import { homedir as homedir2 } from "node:os";
 import path3 from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -75,17 +74,31 @@ function text(value) {
   return typeof value === "string" && value.trim() ? value : void 0;
 }
 
+// src/agents/claude/registry.ts
+import { readdirSync, readFileSync } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { join } from "node:path";
+var registry = join(process.env.CLAUDE_CONFIG_DIR || join(homedir2(), ".claude"), "sessions");
+function presence(pid) {
+  try {
+    process.kill(pid, 0);
+    return object(JSON.parse(readFileSync(join(registry, `${pid}.json`), "utf8")));
+  } catch {
+    return void 0;
+  }
+}
+
 // src/agents/claude/transcript.ts
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 var TAIL_BYTES = 8 * 1024 * 1024;
-function transcriptAt(file, offset) {
+function transcriptAt(file, offset, tailBytes = TAIL_BYTES) {
   let fd;
   try {
     fd = openSync(file, "r");
     const stat = fstatSync(fd);
     if (!stat.isFile()) return;
-    const start = offset ?? Math.max(0, stat.size - TAIL_BYTES);
+    const start = offset ?? Math.max(0, stat.size - tailBytes);
     const size = stat.size - start;
     if (size < 0 || size > TAIL_BYTES) return;
     const buffer = Buffer.alloc(size);
@@ -187,17 +200,8 @@ function stopProgress(rows, sessionId, promptId, summary) {
 
 // src/agents/claude/assistant.ts
 var script = fileURLToPath(import.meta.url);
-var registry = path3.join(process.env.CLAUDE_CONFIG_DIR || path3.join(homedir2(), ".claude"), "sessions");
 var endpoint = assistantSocketPath();
 var uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-function presence(pid) {
-  try {
-    process.kill(pid, 0);
-    return object(JSON.parse(readFileSync(path3.join(registry, `${pid}.json`), "utf8")));
-  } catch {
-    return void 0;
-  }
-}
 function current(info) {
   const host = presence(info.pid);
   if (host?.kind === "interactive" && host.sessionId === info.key.sessionId && host.startedAt === info.startedAt) return host;
@@ -421,7 +425,7 @@ async function observe(payload) {
   }
 }
 try {
-  const input = JSON.parse(readFileSync(0, "utf8"));
+  const input = JSON.parse(readFileSync2(0, "utf8"));
   if (process.argv[2] === "--observe") await observe(input);
   else hook(input);
 } catch {
