@@ -1,5 +1,32 @@
 # @ohmyc/timeline-plugin
 
+## 2.2.1
+
+### Patch Changes
+
+- 5d32f26: Show Antigravity Desktop conversation titles in Timeline. Each archived
+  Desktop turn also refreshes titles generated or edited after earlier turns.
+- 4f14d4e: Use the Claude Code session's custom or AI-generated title in assistant
+  notifications and tmux updates, falling back to its instance name.
+
+  Archive Claude Code session titles in Timeline and pick up late titles
+  and renames on subsequent Stops without re-ingesting historical usage.
+
+- 9985419: Show Codex thread names in Timeline. When Codex finishes a turn, Timeline also
+  refreshes names generated or edited after earlier threads finished.
+- ef18fcb: Fix Codex session titles in the desktop assistant. The packaged hook now
+  reads the thread name or title from Codex before falling back to the prompt.
+- 6d03630: Show Cursor and ZCode conversation titles in Timeline and sync later
+  renames when the host finishes another turn.
+- 49cc746: Refresh Grok and Kimi Code titles when the host names or renames a session
+  after the last turn. Keep the saved title while metadata is unavailable.
+- f8e2d13: Keep OpenCode v1 and v2 session titles in sync after renames without changing
+  archived usage or timestamps, even when the message history is incomplete.
+- 2ce0642: Read only the appended records when archiving long Codex and Claude Code
+  sessions again. Fall back to a full scan if the saved position is unsafe.
+- 12c409e: Reduce memory use when archiving Claude Code and Codex transcripts.
+  Large sessions can now skip a second parse during the Stop hook.
+
 ## 2.2.0
 
 ### Minor Changes
