@@ -2,6 +2,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
+import { DatabaseSync } from 'node:sqlite'
 import type { CollectorEvent } from '../../../src/shared/collectors/types'
 import type { ParsedSessionData } from '@ohmyc/timeline/schema'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -21,6 +22,51 @@ async function adapter() {
 }
 
 describe('Kimi collection', () => {
+  it('keeps replaceable Kimi titles out of the archive even when repeated by hooks', async () => {
+    const home = await mkdtemp(path.join(os.tmpdir(), 'kimi-titles-'))
+    roots.push(home)
+    const directory = path.join(home, 'sessions/project/k1')
+    await mkdir(path.join(directory, 'agents/main'), { recursive: true })
+    await writeFile(path.join(home, 'session_index.jsonl'), JSON.stringify({ sessionId: 'k1', sessionDir: directory }))
+    const metadata = (title: string, titleKind: string) =>
+      writeFile(path.join(directory, 'state.json'), JSON.stringify({ id: 'k1', title, titleKind }))
+    const cli = path.resolve(import.meta.dirname, '../../../dist/ingest.mjs')
+    const env = { HOME: home, OHMYC_HOME: home, KIMI_CODE_HOME: home, NODE_NO_WARNINGS: '1' }
+    const hook = (name: string, title?: string, id = 'k1') => {
+      const payload = { ...envelope, hook_event_name: name, session_id: id, session_title: title,
+        turn_id: 0, origin_kind: 'user', prompt: 'hello' }
+      execFileSync(process.execPath, [cli, '--hook', 'kimi'], { input: JSON.stringify(payload), env })
+    }
+
+    await metadata('Example', 'replaceable')
+    hook('TurnStarted', 'Example')
+    const db = new DatabaseSync(path.join(home, 'timeline.db'), { readOnly: true })
+    try {
+      const row = db.prepare('SELECT summary, summary_source FROM sessions WHERE session_id = ?')
+      const current = () => row.get('kimi:k1')
+      expect.soft(current()).toMatchObject({ summary: 'hello', summary_source: 'first_message' })
+      await metadata('Manual', 'custom')
+      hook('Stop', 'Manual')
+      expect(current()?.summary).toBe('Manual')
+      await metadata('Prompt', 'replaceable')
+      for (const name of ['SessionStart', 'TurnStarted', 'Stop']) {
+        hook(name, 'Prompt')
+        expect.soft(current()?.summary, name).toBe('Manual')
+      }
+      const wire = await readFile(path.resolve(import.meta.dirname, '../../fixtures/kimi/wire.jsonl'))
+      await writeFile(path.join(directory, 'agents/main/wire.jsonl'), wire)
+      execFileSync(process.execPath, [cli, '--replay-pending'], { env })
+      expect.soft(current()?.summary).toBe('Manual')
+      await metadata('Generated', 'generated')
+      hook('Stop')
+      expect(current()?.summary).toBe('Generated')
+      hook('TurnStarted', 'Hook only', 'k2')
+      expect(row.get('kimi:k2')?.summary).toBe('Hook only')
+    } finally {
+      db.close()
+    }
+  })
+
   it('parses native CLI 2.1.1 captures from two consecutive turns', async () => {
     const { parseKimiWire, parseKimiHook } = await adapter()
     const fixtures = path.resolve(import.meta.dirname, '../../fixtures/kimi')

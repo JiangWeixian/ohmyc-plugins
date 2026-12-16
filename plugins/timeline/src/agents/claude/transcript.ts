@@ -1,7 +1,9 @@
 import { closeSync, fstatSync, openSync, readSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import type { TurnOrder } from '../../shared/assistant/wire'
-import { object, type Payload } from '../../shared/payload'
+import { assistantSocketPath, type TurnOrder } from '../../shared/assistant/wire'
+import { object, text, type Payload } from '../../shared/payload'
+import { scanTitles, titleCursor } from './archive'
 
 const TAIL_BYTES = 8 * 1024 * 1024
 
@@ -39,6 +41,46 @@ export function transcriptAt(file: string, offset?: number) {
 
 function mainRow(row: Payload, sessionId: string) {
   return row.sessionId === sessionId && !row.isSidechain
+}
+
+function archivedTitleCursor(sessionId: string, file: string) {
+  let db
+  try {
+    const { DatabaseSync } = process.getBuiltinModule('node:sqlite')
+    db = new DatabaseSync(join(dirname(assistantSocketPath()), 'timeline.db'), { readOnly: true })
+    const row = db.prepare(`
+      SELECT value FROM meta JOIN sessions ON key = agent_name || ':title:' || session_id
+      WHERE session_id = ? AND transcript_path = ? AND agent_name IN ('claude', 'claude-cli')
+    `).get(sessionId, file)
+    if (typeof row?.value === 'string') return row.value
+  } catch {
+    return undefined
+  } finally {
+    db?.close()
+  }
+}
+
+export function paneTitle(sessionId: string, file?: string) {
+  let state = titleCursor()
+  let archivedCustom: string | undefined
+  return (host: Payload) => {
+    if (file) {
+      const raw = archivedTitleCursor(sessionId, file)
+      if (raw) {
+        const saved = titleCursor(raw)
+        const caughtUp = saved.offset >= state.offset
+        if (saved.custom && (!state.custom || caughtUp)) {
+          if (saved.custom !== archivedCustom) state.custom = saved.custom
+          archivedCustom = saved.custom
+        }
+        if (caughtUp) state = { ...saved, custom: state.custom, ai: saved.ai ?? state.ai }
+      }
+      scanTitles(sessionId, file, state)
+    }
+    const name = text(host.name)?.trim()
+    if (host.nameSource === 'user' && name) state.custom = name
+    return state.custom ?? state.ai ?? name
+  }
 }
 
 export function promptTurn(rows: Payload[], sessionId: string, promptId: string): TurnOrder | undefined {

@@ -1,5 +1,6 @@
 import type { Plugin } from '@opencode/plugin'
 import type { HydratedSessionNode } from './opencode'
+import { isDefaultSessionTitle, renamedRootTitle } from './title'
 
 type Context = Pick<Plugin.Context, 'location' | 'session' | 'storage'>
 type Message = Awaited<ReturnType<Context['session']['context']>>[number]
@@ -57,7 +58,12 @@ function messageSkillNames(message: Message): string[] {
 
 export function createOpenCodeV2Runtime(
   ctx: Context,
-  deps: { writeTree: (tree: HydratedSessionNode) => Promise<void>; hasExistingSession: (id: string) => boolean; log: Log },
+  deps: {
+    writeTree: (tree: HydratedSessionNode) => Promise<void>
+    hasExistingSession: (id: string) => boolean
+    updateTitle: (id: string, title: string) => void
+    log: Log
+  },
 ) {
   let tail = Promise.resolve()
   const compacting = new Set<string>()
@@ -67,7 +73,21 @@ export function createOpenCodeV2Runtime(
     await ctx.storage.set(key(id), JSON.parse(JSON.stringify(snapshot)))
   }
 
-  async function checkpoint(sessionID: string, options: { compacting?: boolean; compactionFailed?: boolean; deleted?: boolean } = {}) {
+  async function checkpoint(sessionID: string, options: {
+    compacting?: boolean
+    compactionFailed?: boolean
+    deleted?: boolean
+    renamed?: boolean
+  } = {}) {
+    if (options.renamed) {
+      // A rename can arrive after the last turn, even without a complete history.
+      const title = await renamedRootTitle(ctx, sessionID)
+      if (!title) return
+      deps.updateTitle(sessionID, title)
+      const previous = await saved(sessionID)
+      if (previous) await save(sessionID, { ...previous, info: { ...previous.info, title } })
+      return
+    }
     if (options.compactionFailed) compacting.delete(sessionID)
     const loaded = new Map<string, Snapshot>()
     const completedCompactions = new Set<string>()
@@ -109,7 +129,11 @@ export function createOpenCodeV2Runtime(
         if (names.length) skillMessages.set(message.id, { id: message.id, names })
       }
       const snapshot: Snapshot = {
-        info: { id: info.id, parentID: info.parentID, title: info.title, time: info.time, model: info.model, directory: info.location.directory },
+        info: {
+          id: info.id, parentID: info.parentID,
+          title: isDefaultSessionTitle(info.title) ? previous?.info.title : info.title?.trim(),
+          time: info.time, model: info.model, directory: info.location.directory,
+        },
         messages: [...messages.values()],
         historyIDs: [...new Set([...prefix, ...context.filter(message => message.type !== 'compaction' || message.status !== 'running').map(message => message.id)])],
         skillMessages: [...skillMessages.values()],
@@ -150,6 +174,7 @@ export function createOpenCodeV2Runtime(
     }
     if (options.compacting) compacting.add(sessionID)
     if (!complete) {
+      if (!snapshot.deleted && root.info.title) deps.updateTitle(rootID, root.info.title)
       deps.log('warn', 'OpenCode v2 history incomplete; preserving existing Timeline statistics', { sessionID: rootID })
       return
     }
@@ -169,6 +194,7 @@ export function createOpenCodeV2Runtime(
       const data = event.data as { sessionID?: string }
       if (!data?.sessionID) return Promise.resolve()
       return enqueue(data.sessionID, {
+        renamed: event.type === 'session.renamed',
         deleted: event.type === 'session.deleted',
         compactionFailed: event.type === 'session.compaction.failed',
       })

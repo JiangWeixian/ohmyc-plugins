@@ -1361,8 +1361,10 @@ var cac = (name = "") => new CAC(name);
 import os7 from "node:os";
 import path13 from "node:path";
 
-// src/agents/codex/skill.ts
-import { readFileSync as readFileSync2 } from "node:fs";
+// src/agents/claude/archive.ts
+import { createHash } from "node:crypto";
+import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { basename, isAbsolute } from "node:path";
 
 // src/shared/payload.ts
 function object2(value) {
@@ -1372,11 +1374,167 @@ function text(value) {
   return typeof value === "string" && value.trim() ? value : void 0;
 }
 
+// src/agents/claude/registry.ts
+import { readdirSync, readFileSync as readFileSync2 } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+var registry = join(process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude"), "sessions");
+function presence(pid) {
+  try {
+    process.kill(pid, 0);
+    return object2(JSON.parse(readFileSync2(join(registry, `${pid}.json`), "utf8")));
+  } catch {
+    return void 0;
+  }
+}
+function userNames() {
+  const names2 = /* @__PURE__ */ new Map();
+  let files;
+  try {
+    files = readdirSync(registry);
+  } catch {
+    return names2;
+  }
+  for (const file of files) {
+    if (!/^[1-9]\d*\.json$/.test(file)) continue;
+    const pid = Number.parseInt(file, 10);
+    const host = presence(pid);
+    if (host?.kind !== "interactive" || host.pid !== pid || host.nameSource !== "user") continue;
+    const name = text(host.name)?.trim();
+    if (name && typeof host.sessionId === "string") names2.set(host.sessionId, name);
+  }
+  return names2;
+}
+
+// src/agents/claude/archive.ts
+var BLOCK = 1024 * 1024;
+var HISTORY_BUDGET = 16 * BLOCK;
+function titleCursor(raw = null) {
+  if (raw) {
+    try {
+      const value = JSON.parse(raw);
+      if (Number.isSafeInteger(value?.offset) && value.offset >= 0) {
+        return {
+          offset: value.offset,
+          ino: value.ino,
+          mtime: value.mtime,
+          head: text(value.head),
+          custom: text(value.custom),
+          ai: text(value.ai)
+        };
+      }
+    } catch {
+    }
+  }
+  return { offset: 0 };
+}
+function scanTitles(id, file, state, budget = Infinity) {
+  if (!file || !isAbsolute(file) || basename(file) !== id + ".jsonl") return;
+  let fd;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat4 = fstatSync(fd);
+    if (!stat4.isFile()) return;
+    if (state.head && state.ino === stat4.ino && state.offset === stat4.size && state.mtime === stat4.mtimeMs) {
+      return { bytes: 0, complete: true };
+    }
+    const head = Buffer.allocUnsafe(Math.min(4096, stat4.size));
+    if (readSync(fd, head, 0, head.length, 0) !== head.length) return;
+    const fingerprint = () => createHash("sha256").update(head.subarray(0, state.offset)).digest("hex");
+    if (state.ino !== stat4.ino || stat4.size <= state.offset || state.head !== fingerprint()) state.offset = 0;
+    state.ino = stat4.ino;
+    state.mtime = stat4.mtimeMs;
+    const start = state.offset;
+    const buffer = Buffer.allocUnsafe(Math.min(BLOCK, stat4.size - start + 1));
+    while (state.offset < stat4.size && state.offset - start < budget) {
+      const from = Math.max(0, state.offset - 1);
+      const count3 = readSync(fd, buffer, 0, Math.min(buffer.length, stat4.size - from), from);
+      if (!count3) break;
+      const bytes = buffer.subarray(0, count3);
+      const last = bytes.lastIndexOf(10);
+      if (from + last + 1 <= state.offset) {
+        if (from + count3 === stat4.size) break;
+        state.offset = from + count3;
+        continue;
+      }
+      state.offset = from + last + 1;
+      if (!bytes.includes('-title"')) continue;
+      const lines = bytes.subarray(from ? bytes.indexOf(10) + 1 : 0, last).toString("utf8").split("\n");
+      for (const line of lines) {
+        if (!line.includes('-title"')) continue;
+        try {
+          const row = object2(JSON.parse(line));
+          if (!row || row.sessionId !== id || row.isSidechain || row.agentId || row.agent_id) continue;
+          if (row.type === "custom-title") state.custom = text(row.customTitle)?.trim() ?? state.custom;
+          if (row.type === "ai-title") state.ai = text(row.aiTitle)?.trim() ?? state.ai;
+        } catch {
+        }
+      }
+    }
+    state.head = fingerprint();
+    return { bytes: state.offset - start, complete: state.offset === stat4.size };
+  } catch {
+    return void 0;
+  } finally {
+    if (fd !== void 0) closeSync(fd);
+  }
+}
+function applyClaudeTitles(db, data) {
+  const names2 = userNames();
+  const prefix = data.agentName + ":title:";
+  const archived = db.prepare(`
+    SELECT session_id, transcript_path, meta.value AS cursor,
+      CASE WHEN summary_source = 'auto' AND summary <> '(untitled session)' THEN summary END AS title
+    FROM sessions LEFT JOIN meta ON meta.key = ? || session_id WHERE agent_name = ?
+  `).all(prefix, data.agentName);
+  if (!archived.some((row) => row.session_id === data.sessionId)) {
+    archived.push({ session_id: data.sessionId, transcript_path: data.transcriptPath, cursor: null, title: null });
+  }
+  let remaining = HISTORY_BUDGET;
+  const cursors = [];
+  const changes = [];
+  for (const row of archived) {
+    const id = row.session_id;
+    const current = id === data.sessionId;
+    if (!current && remaining <= 0) continue;
+    const state = titleCursor(row.cursor);
+    const scan = scanTitles(
+      id,
+      current ? data.transcriptPath : row.transcript_path,
+      state,
+      current ? Infinity : remaining
+    );
+    if (!current) remaining -= scan?.bytes ?? 0;
+    state.custom = names2.get(id) ?? state.custom;
+    const serialized = JSON.stringify(state);
+    if (serialized !== row.cursor && (scan || state.custom)) cursors.push([prefix + id, serialized]);
+    if (!current && !scan?.complete && !names2.has(id)) continue;
+    const title = state.custom ?? state.ai ?? (!scan?.complete ? row.title : void 0);
+    if (!title) continue;
+    if (current) {
+      data.summary = title;
+      data.summarySource = "auto";
+    } else if (title !== row.title) changes.push([title, id]);
+  }
+  if (cursors.length || changes.length) {
+    const save = db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)");
+    const update = db.prepare(`
+      UPDATE sessions SET summary = ?, summary_source = 'auto'
+      WHERE session_id = ? AND agent_name = ?
+    `);
+    db.transaction(() => {
+      for (const entry of cursors) save.run(...entry);
+      for (const [name, id] of changes) update.run(name, id, data.agentName);
+    })();
+  }
+}
+
 // src/agents/codex/skill.ts
+import { readFileSync as readFileSync3 } from "node:fs";
 function codexReadSkills(transcriptPath) {
   let raw;
   try {
-    raw = readFileSync2(transcriptPath, "utf8");
+    raw = readFileSync3(transcriptPath, "utf8");
   } catch {
     return [];
   }
@@ -1405,6 +1563,66 @@ function codexReadSkills(transcriptPath) {
 function addCodexReadSkills(data) {
   const skills = codexReadSkills(data.transcriptPath);
   if (skills.length) data.skills = [.../* @__PURE__ */ new Set([...data.skills ?? [], ...skills])];
+}
+
+// src/agents/codex/threads.ts
+import { readdirSync as readdirSync2 } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { join as join2 } from "node:path";
+async function readCodexThreads(read) {
+  try {
+    const codexHome = process.env.CODEX_HOME || join2(process.env.HOME || homedir2(), ".codex");
+    const versions = readdirSync2(codexHome).map((name) => /^state_(\d+)\.sqlite$/.exec(name)).filter((match) => match !== null).sort((a, b) => Number(a[1]) - Number(b[1]));
+    const latest = versions.at(-1);
+    if (!latest) return;
+    const { DatabaseSync } = await import("node:sqlite");
+    const state = new DatabaseSync(join2(codexHome, latest[0]), { readOnly: true });
+    try {
+      state.exec("BEGIN");
+      const names2 = state.prepare("SELECT name FROM threads WHERE id = ?");
+      return read((id) => text(names2.get(id)?.name)?.trim(), state);
+    } finally {
+      state.close();
+    }
+  } catch {
+    return void 0;
+  }
+}
+async function applyCodexNames(db, data) {
+  const archived = db.prepare(`
+    SELECT session_id, CASE WHEN summary_source = 'auto' THEN summary END AS name
+    FROM sessions WHERE agent_name = 'codex' AND session_id <> ?
+  `).all(data.sessionId);
+  const result = await readCodexThreads((nameFor) => {
+    const changes = [];
+    for (const row of archived) {
+      const next = nameFor(row.session_id);
+      if (next && next !== row.name) changes.push([next, row.session_id]);
+    }
+    return { name: nameFor(data.sessionId), changes };
+  });
+  if (result?.changes.length) {
+    const update = db.prepare(`
+      UPDATE sessions SET summary = ?, summary_source = 'auto'
+      WHERE agent_name = 'codex' AND session_id = ?
+    `);
+    db.transaction(() => {
+      for (const change of result.changes) update.run(...change);
+    })();
+  }
+  let name = result?.name;
+  if (!name) {
+    const previous = db.prepare(`
+      SELECT summary FROM sessions
+      WHERE session_id = ? AND agent_name = 'codex' AND summary_source = 'auto'
+    `).get(data.sessionId);
+    const saved = text(object2(previous)?.summary)?.trim();
+    if (saved !== "(untitled session)") name = saved;
+  }
+  if (name) {
+    data.summary = name;
+    data.summarySource = "auto";
+  }
 }
 
 // src/shared/collectors/skill.ts
@@ -1440,7 +1658,7 @@ function cursorReadSkill(name, input, output, succeeded, cwd) {
 import path4 from "node:path";
 
 // src/shared/collectors/identity.ts
-import { createHash } from "node:crypto";
+import { createHash as createHash2 } from "node:crypto";
 function hasText(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -1456,7 +1674,7 @@ function eventKey(event) {
     );
     return value;
   };
-  return createHash("sha256").update(JSON.stringify(canonical(event))).digest("hex");
+  return createHash2("sha256").update(JSON.stringify(canonical(event))).digest("hex");
 }
 function createEvent(semantic, observedAt, identity) {
   return { ...semantic, eventId: eventKey(identity ? { ...semantic, ...identity } : semantic), observedAt };
@@ -1571,8 +1789,44 @@ function parseCursorHook(input, observedAt) {
   return [];
 }
 
+// src/agents/cursor/titles.ts
+import { lstatSync, readdirSync as readdirSync3, readFileSync as readFileSync4 } from "node:fs";
+import { homedir as homedir3 } from "node:os";
+import { join as join3 } from "node:path";
+function directories(root) {
+  try {
+    return readdirSync3(root, { withFileTypes: true }).filter((entry) => entry.isDirectory());
+  } catch {
+    return [];
+  }
+}
+var cursorTitles = (sessions) => {
+  const root = join3(homedir3(), ".cursor", "chats");
+  const paths = /* @__PURE__ */ new Map();
+  for (const bucket of directories(root)) {
+    const path14 = join3(root, bucket.name);
+    for (const { name: id } of directories(path14)) {
+      if (!sessions.has(id)) continue;
+      paths.set(id, paths.has(id) ? "" : join3(path14, id, "meta.json"));
+    }
+  }
+  const titles = /* @__PURE__ */ new Map();
+  for (const [id, file] of paths) {
+    if (!file) continue;
+    try {
+      if (!lstatSync(file).isFile()) continue;
+      const meta = object2(JSON.parse(readFileSync4(file, "utf8")));
+      const title = text(meta?.title)?.trim();
+      if (title && !meta?.isSubagent && meta?.hasConversation !== false) titles.set(id, title);
+    } catch {
+      continue;
+    }
+  }
+  return titles;
+};
+
 // src/agents/cursor/transcript.ts
-import { createHash as createHash2 } from "node:crypto";
+import { createHash as createHash3 } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 function contentText(content) {
   if (typeof content === "string") return content;
@@ -1676,7 +1930,7 @@ async function readTranscript(transcriptPath) {
   return { turns, complete, fileSize: info.size };
 }
 function turnId(prompt, ordinal) {
-  const hash = createHash2("sha256").update(prompt).digest("hex");
+  const hash = createHash3("sha256").update(prompt).digest("hex");
   return `transcript:${hash}:${ordinal}`;
 }
 async function hydrateCursor(events) {
@@ -1899,6 +2153,7 @@ function parseGrokHook(input, observedAt) {
 }
 
 // src/agents/grok/session.ts
+import { lstatSync as lstatSync2, readdirSync as readdirSync4, readFileSync as readFileSync5, realpathSync } from "node:fs";
 import { readdir, readFile as readFile2, stat as stat2 } from "node:fs/promises";
 import os3 from "node:os";
 import path5 from "node:path";
@@ -1938,10 +2193,10 @@ async function stableRead(filePath) {
     return null;
   }
 }
-function parseSummary(file, expectedId) {
+function parseSummaryPayload(raw, expectedId) {
   let payload;
   try {
-    payload = object2(JSON.parse(file.raw));
+    payload = object2(JSON.parse(raw));
   } catch {
     return null;
   }
@@ -1951,9 +2206,14 @@ function parseSummary(file, expectedId) {
     console.warn("[timeline] unsupported Grok chat format");
     return null;
   }
+  return payload;
+}
+function parseSummary(file, expectedId) {
+  const payload = parseSummaryPayload(file.raw, expectedId);
+  if (!payload) return null;
   return {
     id: expectedId,
-    project: text(info?.cwd),
+    project: text(object2(payload.info)?.cwd),
     title: text(payload?.generated_title) ?? text(payload?.session_summary),
     model: text(payload?.current_model_id),
     updatedAt: timestamp(payload?.updated_at),
@@ -1963,6 +2223,58 @@ function parseSummary(file, expectedId) {
     mtimeMs: file.mtimeMs,
     parentId: text(payload?.parent_session_id)
   };
+}
+function grokTitles(sessions) {
+  const titles = /* @__PURE__ */ new Map();
+  const home = process.env.GROK_HOME ?? path5.join(os3.homedir(), ".grok");
+  let root;
+  try {
+    root = path5.join(realpathSync(home), "sessions");
+    if (!lstatSync2(root).isDirectory()) return titles;
+  } catch {
+    return titles;
+  }
+  const directories2 = /* @__PURE__ */ new Map();
+  for (const [id, transcript] of sessions) {
+    if (path5.isAbsolute(transcript)) directories2.set(id, path5.dirname(transcript));
+  }
+  if (directories2.size !== sessions.size) {
+    const register = (name, directory) => {
+      if (sessions.get(name) !== "grok://" + name) return;
+      directories2.set(name, directories2.has(name) ? "" : directory);
+    };
+    let projects;
+    try {
+      projects = readdirSync4(root, { withFileTypes: true });
+    } catch {
+      projects = [];
+    }
+    for (const project2 of projects) {
+      if (!project2.isDirectory()) continue;
+      const directory = path5.join(root, project2.name);
+      register(project2.name, directory);
+      try {
+        for (const name of readdirSync4(directory)) register(name, path5.join(directory, name));
+      } catch {
+        continue;
+      }
+    }
+  }
+  for (const [id, directory] of directories2) {
+    if (!directory || path5.basename(directory) !== id) continue;
+    try {
+      const actual = realpathSync(directory);
+      if (!actual.startsWith(root + path5.sep) || path5.basename(actual) !== id) continue;
+      const file = path5.join(actual, "summary.json");
+      if (!lstatSync2(file).isFile()) continue;
+      const summary = parseSummaryPayload(readFileSync5(file, "utf8"), id);
+      const title = text(summary?.generated_title)?.trim();
+      if (title && !text(summary?.session_kind)?.startsWith("subagent")) titles.set(id, title);
+    } catch {
+      continue;
+    }
+  }
+  return titles;
 }
 async function directoriesNamed(root, expectedId) {
   const found = [];
@@ -2224,6 +2536,80 @@ async function parseZcodeHook(input, observedAt) {
   ];
 }
 
+// src/agents/zcode/titles.ts
+import { homedir as homedir4 } from "node:os";
+import { join as join4 } from "node:path";
+
+// src/shared/collectors/titles.ts
+function sqliteTitles(sessions, file, query, nativeId = (id) => id) {
+  const titles = /* @__PURE__ */ new Map();
+  try {
+    const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+    const host = new DatabaseSync(file, { readOnly: true });
+    try {
+      host.exec("BEGIN");
+      const statement = host.prepare(query);
+      for (const [id, transcript] of sessions) {
+        const key = nativeId(id, transcript);
+        const title = key && text(statement.get(key)?.title)?.trim();
+        if (title) titles.set(id, title);
+      }
+    } finally {
+      host.close();
+    }
+  } catch {
+  }
+  return titles;
+}
+function applyCollectorTitles(db, data, read, refresh, hookTitle) {
+  const prefix = data.agentName + ":";
+  const id = data.sessionId.slice(prefix.length);
+  const sessions = /* @__PURE__ */ new Map([[id, data.transcriptPath]]);
+  const archived = refresh ? db.prepare(`
+    SELECT session_id, transcript_path, CASE WHEN summary_source = 'auto' THEN summary END AS title
+    FROM sessions WHERE agent_name = ? AND session_id GLOB ? AND session_id <> ?
+  `).all(data.agentName, prefix + "*", data.sessionId) : [];
+  for (const row of archived) sessions.set(row.session_id.slice(prefix.length), row.transcript_path);
+  const titles = read?.(sessions);
+  const changes = [];
+  for (const row of archived) {
+    const next = titles?.get(row.session_id.slice(prefix.length));
+    if (next && next !== row.title) changes.push([next, row.session_id]);
+  }
+  if (changes.length) {
+    const update = db.prepare(`
+      UPDATE sessions SET summary = ?, summary_source = 'auto'
+      WHERE session_id = ? AND agent_name = ?
+    `);
+    db.transaction(() => {
+      for (const [title2, session] of changes) update.run(title2, session, data.agentName);
+    })();
+  }
+  const hostTitle = titles?.get(id);
+  let title = hostTitle;
+  if (!title) {
+    const previous = db.prepare(`
+      SELECT summary FROM sessions
+      WHERE session_id = ? AND agent_name = ? AND summary_source = 'auto'
+    `).get(data.sessionId, data.agentName);
+    const saved = text(object2(previous)?.summary)?.trim();
+    if (saved && saved !== "(untitled session)") title = saved;
+    else if (hostTitle === void 0) title = hookTitle;
+  }
+  if (title) {
+    data.summary = title;
+    data.summarySource = "auto";
+  }
+}
+
+// src/agents/zcode/titles.ts
+var zcodeTitles = (sessions) => sqliteTitles(
+  sessions,
+  join4(homedir4(), ".zcode", "cli", "db", "db.sqlite"),
+  `SELECT title FROM session
+   WHERE id = ? AND parent_id IS NULL AND title_source IN ('generated', 'custom')`
+);
+
 // src/agents/kimi/hooks.ts
 import path6 from "node:path";
 function turnId2(value) {
@@ -2246,7 +2632,7 @@ function parseKimiHook(input, observedAt) {
   const id = text(data?.session_id);
   const hook = text(data?.hook_event_name);
   if (!data || !id || !hook || data.client_type !== "kimi_code_cli" || !Number.isFinite(observedAt)) return [];
-  const base = { project: text(data.cwd), title: text(data.session_title) };
+  const base = { project: text(data.cwd) };
   if (hook === "TurnStarted") {
     const nativeTurn = turnId2(data.turn_id);
     const prompt = text(data.prompt);
@@ -2270,6 +2656,7 @@ function parseKimiHook(input, observedAt) {
 }
 
 // src/agents/kimi/session.ts
+import { lstatSync as lstatSync3, readFileSync as readFileSync6, realpathSync as realpathSync2 } from "node:fs";
 import { readFile as readFile4, realpath, stat as stat3 } from "node:fs/promises";
 import os4 from "node:os";
 import path7 from "node:path";
@@ -2374,19 +2761,57 @@ function inside(root, candidate) {
   const relative = path7.relative(root, candidate);
   return relative !== "" && relative !== ".." && !relative.startsWith(`..${path7.sep}`) && !path7.isAbsolute(relative);
 }
+function sessionIndex(raw) {
+  const entries = /* @__PURE__ */ new Map();
+  for (const line of raw.split("\n")) {
+    try {
+      const value = object2(JSON.parse(line));
+      if (typeof value?.sessionId === "string") entries.set(value.sessionId, value);
+    } catch {
+      continue;
+    }
+  }
+  return entries;
+}
+function sessionTitle(state) {
+  return state.titleKind === "replaceable" ? null : text(state.title)?.trim();
+}
+function kimiTitles(sessions) {
+  const titles = /* @__PURE__ */ new Map();
+  const home = process.env.KIMI_CODE_HOME ?? path7.join(os4.homedir(), ".kimi-code");
+  let root, entries;
+  try {
+    root = path7.join(realpathSync2(home), "sessions");
+    const index = path7.join(home, "session_index.jsonl");
+    if (!lstatSync3(index).isFile()) return titles;
+    entries = sessionIndex(readFileSync6(index, "utf8"));
+  } catch {
+    return titles;
+  }
+  for (const id of sessions.keys()) {
+    const directory = text(entries.get(id)?.sessionDir);
+    if (!directory || !path7.isAbsolute(directory) || path7.basename(directory) !== id) continue;
+    try {
+      const actual = realpathSync2(directory);
+      if (!inside(root, actual) || path7.basename(actual) !== id) continue;
+      const file = path7.join(actual, "state.json");
+      if (!lstatSync3(file).isFile()) continue;
+      const state = object2(JSON.parse(readFileSync6(file, "utf8")));
+      if (state?.id !== id) continue;
+      const title = sessionTitle(state);
+      if (title !== void 0) titles.set(id, title);
+    } catch {
+      continue;
+    }
+  }
+  return titles;
+}
 async function hydrateKimi(events, home = process.env.KIMI_CODE_HOME ?? path7.join(os4.homedir(), ".kimi-code")) {
   const id = events[0]?.nativeSessionId;
   if (!id || !events.some((event) => event.needsHydration)) return [];
   const index = await stableRead2(path7.join(home, "session_index.jsonl"));
   if (!index) return [];
-  let entry;
-  for (const line of index.raw.split("\n")) {
-    try {
-      const value = object2(JSON.parse(line));
-      if (value?.sessionId === id) entry = value;
-    } catch {
-    }
-  }
+  const entry = sessionIndex(index.raw).get(id);
   const directory = text(entry?.sessionDir);
   if (!directory || !path7.isAbsolute(directory) || path7.basename(directory) !== id) return [];
   const sessionsRoot = await realpath(path7.join(home, "sessions")).catch(() => "");
@@ -2424,7 +2849,7 @@ async function hydrateKimi(events, home = process.env.KIMI_CODE_HOME ?? path7.jo
     return kimiEvent(id, observedAt, {
       ...facts,
       sourceAt: Math.max(event.sourceAt ?? 0, wire.mtimeMs),
-      title: text(metadata.title),
+      title: sessionTitle(metadata) ?? void 0,
       transcriptPath: actualWire,
       fileSize: wire.size,
       usage: event.usage ? { ...event.usage, status: hasChildren && event.usage.status === "complete" ? "partial" : event.usage.status } : void 0
@@ -2439,7 +2864,7 @@ async function hydrateKimi(events, home = process.env.KIMI_CODE_HOME ?? path7.jo
 
 // src/agents/antigravity/assistant.ts
 import { randomUUID as randomUUID2 } from "node:crypto";
-import { constants } from "node:fs";
+import { constants as constants2 } from "node:fs";
 import { lstat, mkdir as mkdir2, open, readdir as readdir2, readFile as readFile7, realpath as realpath2, rename, unlink as unlink2, writeFile as writeFile2 } from "node:fs/promises";
 import os6 from "node:os";
 import path11 from "node:path";
@@ -2448,10 +2873,10 @@ import { fileURLToPath } from "node:url";
 
 // src/shared/assistant/wire.ts
 import { createConnection } from "node:net";
-import { homedir } from "node:os";
+import { homedir as homedir5 } from "node:os";
 import path8 from "node:path";
 function assistantSocketPath(home = process.env.OHMYC_HOME) {
-  return path8.join(home || path8.join(homedir(), ".config", "ohmyc"), "assistant-events.sock");
+  return path8.join(home || path8.join(homedir5(), ".config", "ohmyc"), "assistant-events.sock");
 }
 function encodeAssistantFrame(event) {
   return JSON.stringify({ ...event, v: 1 }) + "\n";
@@ -2471,12 +2896,12 @@ function sendAssistantEvents(socketPath, events, timeoutMs) {
 }
 
 // src/shared/collectors/lock.ts
-import { createHash as createHash3, randomUUID } from "node:crypto";
+import { createHash as createHash4, randomUUID } from "node:crypto";
 import { link, mkdir, readFile as readFile5, unlink, writeFile } from "node:fs/promises";
 import path9 from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 function lockPath(home, key) {
-  return path9.join(home, "collectors", createHash3("sha256").update(key).digest("hex"), "lock");
+  return path9.join(home, "collectors", createHash4("sha256").update(key).digest("hex"), "lock");
 }
 async function readLock(filePath) {
   let raw;
@@ -2688,7 +3113,7 @@ function stopOutcome(hook) {
   }
 }
 async function latestPrompt(transcript) {
-  const file = await open(transcript, constants.O_RDONLY | constants.O_NONBLOCK);
+  const file = await open(transcript, constants2.O_RDONLY | constants2.O_NONBLOCK);
   try {
     const info = await file.stat();
     if (!info.isFile()) return;
@@ -2862,8 +3287,34 @@ async function runAntigravityHook(input, home, archive) {
   process.stdout.write("{}\n");
 }
 
+// src/agents/antigravity/titles.ts
+import { homedir as homedir6 } from "node:os";
+import { join as join5 } from "node:path";
+function desktopId(nativeId, transcript) {
+  const id = nativeId.toLowerCase();
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) return;
+  const logs = join5(homedir6(), ".gemini", "antigravity", "brain", id, ".system_generated", "logs");
+  if (transcript === join5(logs, "transcript.jsonl") || transcript === join5(logs, "transcript_full.jsonl")) return id;
+}
+function desktopStop(input, events) {
+  const root = text(object2(input)?.rootConversationId)?.toLowerCase();
+  return events.some((event) => {
+    if (!event.transcriptPath) return false;
+    const id = desktopId(event.nativeSessionId, event.transcriptPath);
+    return id && (!root || id === root);
+  });
+}
+var antigravityTitles = (sessions) => sqliteTitles(
+  sessions,
+  join5(homedir6(), ".gemini", "antigravity", "conversation_summaries.db"),
+  `SELECT title FROM conversation_summaries AS s
+   WHERE conversation_id = ? AND parent_conversation_id = '' AND nesting_depth = 0
+     AND NOT EXISTS (SELECT 1 FROM conversation_parents AS p WHERE p.conversation_id = s.conversation_id)`,
+  desktopId
+);
+
 // src/shared/collectors/journal.ts
-import { createHash as createHash4, randomUUID as randomUUID3 } from "node:crypto";
+import { createHash as createHash5, randomUUID as randomUUID3 } from "node:crypto";
 import { link as link2, mkdir as mkdir3, open as open2, readdir as readdir3, readFile as readFile8, rename as rename2, unlink as unlink3 } from "node:fs/promises";
 import path12 from "node:path";
 
@@ -3049,7 +3500,7 @@ function toSnapshot(state) {
 
 // src/shared/collectors/journal.ts
 function legacyDirectory(home, key) {
-  return path12.join(home, "collectors", createHash4("sha256").update(key).digest("hex"));
+  return path12.join(home, "collectors", createHash5("sha256").update(key).digest("hex"));
 }
 function collectorDirectory(home, key) {
   const host = hostOf(key);
@@ -3214,12 +3665,12 @@ function createJournal(home) {
     },
     async keys() {
       const root = path12.join(home, "collectors");
-      const directories = (await names(root)).filter((name) => HEX_HASH.test(name)).map((name) => path12.join(root, name));
+      const directories2 = (await names(root)).filter((name) => HEX_HASH.test(name)).map((name) => path12.join(root, name));
       for (const host of ["kimi", "zcode"]) {
-        directories.push(...(await names(path12.join(root, host))).filter((name) => HEX_HASH.test(name)).map((name) => path12.join(root, host, name)));
+        directories2.push(...(await names(path12.join(root, host))).filter((name) => HEX_HASH.test(name)).map((name) => path12.join(root, host, name)));
       }
       const keys = /* @__PURE__ */ new Set();
-      for (const base of directories) {
+      for (const base of directories2) {
         try {
           const identity = JSON.parse(await readFile8(path12.join(base, "identity.json"), "utf8"));
           if (typeof identity.key !== "string" || !hostOf(identity.key)) continue;
@@ -3431,14 +3882,9 @@ cli.command("", "Ingest a single session into the timeline DB").option("--sessio
 cli.help();
 cli.parse();
 async function runDiskMode(sessionId, transcriptPath, agentName) {
-  const db = openDatabase();
-  try {
-    const parsed = parseTranscript(sessionId, transcriptPath, { agentName });
-    if (agentName === "codex") addCodexReadSkills(parsed);
-    createWriter(db).writeSession(parsed);
-  } finally {
-    closeDatabase(db);
-  }
+  const parsed = parseTranscript(sessionId, transcriptPath, { agentName });
+  if (agentName === "codex") addCodexReadSkills(parsed);
+  await archiveSession(parsed);
 }
 var transcriptUsageAgents = /* @__PURE__ */ new Set(["claude", "claude-cli", "codex"]);
 function applyTranscriptUsage(data) {
@@ -3458,8 +3904,13 @@ function applyTranscriptUsage(data) {
 async function runRawMode() {
   const data = await readJsonStdin("--raw");
   applyTranscriptUsage(data);
+  await archiveSession(data);
+}
+async function archiveSession(data) {
   const db = openDatabase();
   try {
+    if (data.agentName === "codex") await applyCodexNames(db, data);
+    if (data.agentName === "claude" || data.agentName === "claude-cli") applyClaudeTitles(db, data);
     createWriter(db).writeSession(data);
   } finally {
     closeDatabase(db);
@@ -3496,13 +3947,27 @@ var hookParsers = {
   kimi: parseKimiHook,
   zcode: parseZcodeHook
 };
-async function withCollectorWriter(action) {
+var titleReaders = {
+  cursor: cursorTitles,
+  zcode: zcodeTitles,
+  grok: grokTitles,
+  kimi: kimiTitles,
+  antigravity: antigravityTitles
+};
+async function withCollectorWriter(action, source, refresh = false, hookTitle) {
   let db;
   let writer;
   try {
     await action((data) => {
       db ??= openDatabase({ busyTimeoutMs: 100 });
       writer ??= createWriter(db);
+      if (data.agentName) {
+        const current = source && sessionKey(source.agent, source.nativeSessionId) === data.sessionId;
+        const sync = Boolean(current && refresh);
+        const fallback = current ? hookTitle : void 0;
+        const read = sync || !source || fallback ? titleReaders[data.agentName] : void 0;
+        applyCollectorTitles(db, data, read, sync, fallback);
+      }
       return writer.writeSession(data);
     });
   } finally {
@@ -3517,9 +3982,12 @@ async function runHookMode(requestedHost) {
   const host = requestedHost === "auto" ? detectHost(input, process.env) : requestedHost;
   if (!host) fail("unable to detect native hook host");
   const home = collectorHome();
-  const archive = (events2) => withCollectorWriter(async (write) => {
-    await ingestEvents(events2, { home, hydrate, write });
-  });
+  const archive = (events2) => {
+    const refresh = host === "antigravity" ? desktopStop(input, events2) : host === "zcode" ? object2(input)?.hookEventName === "Stop" : events2.some((event) => event.needsHydration && !event.unresolvedParent);
+    return withCollectorWriter(async (write) => {
+      await ingestEvents(events2, { home, hydrate, write });
+    }, events2[0], refresh, host === "kimi" ? text(object2(input)?.session_title) : void 0);
+  };
   if (host === "antigravity") return runAntigravityHook(input, home, archive);
   const events = await hookParsers[host](input, Date.now());
   if (!events.length) fail(`invalid ${host} hook payload`);

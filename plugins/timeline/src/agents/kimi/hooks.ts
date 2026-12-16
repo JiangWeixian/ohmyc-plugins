@@ -33,7 +33,7 @@ export function parseKimiHook(input: unknown, observedAt: number): CollectorEven
   const id = text(data?.session_id)
   const hook = text(data?.hook_event_name)
   if (!data || !id || !hook || data.client_type !== 'kimi_code_cli' || !Number.isFinite(observedAt)) return []
-  const base = { project: text(data.cwd), title: text(data.session_title) }
+  const base = { project: text(data.cwd) }
   if (hook === 'TurnStarted') {
     const nativeTurn = turnId(data.turn_id)
     const prompt = text(data.prompt)

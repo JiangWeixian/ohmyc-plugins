@@ -31,10 +31,12 @@ describe('dist/ingest.mjs (node entry)', () => {
   let tmpDir: string
   let dbDir: string
   let transcriptPath: string
+  let home: NodeJS.ProcessEnv
 
   beforeEach(() => {
     tmpDir = mkdtempSync(path.join(os.tmpdir(), 'ingest-node-'))
     dbDir = path.join(tmpDir, 'ohmyc')
+    home = { HOME: tmpDir, CODEX_HOME: path.join(tmpDir, 'codex'), OHMYC_HOME: dbDir }
     mkdirSync(dbDir, { recursive: true })
     transcriptPath = path.join(tmpDir, 'session-aaa.jsonl')
     writeFileSync(transcriptPath, `${MINIMAL_TRANSCRIPT}\n`)
@@ -46,7 +48,7 @@ describe('dist/ingest.mjs (node entry)', () => {
 
   function run(args: string[], stdin?: string, env: NodeJS.ProcessEnv = {}) {
     return spawnSync('node', [INGEST_MJS, ...args], {
-      env: { ...process.env, OHMYC_HOME: dbDir, ...env },
+      env: { ...process.env, ...home, ...env },
       input: stdin,
       encoding: 'utf8',
     })
@@ -59,7 +61,7 @@ describe('dist/ingest.mjs (node entry)', () => {
     copyFileSync(INGEST_MJS, path.join(cacheDist, 'ingest.mjs'))
 
     return spawnSync('node', [path.join(cacheDist, 'ingest.mjs'), ...args], {
-      env: { ...process.env, OHMYC_HOME: dbDir },
+      env: { ...process.env, ...home },
       input: stdin,
       encoding: 'utf8',
     })
@@ -157,6 +159,81 @@ describe('dist/ingest.mjs (node entry)', () => {
       agent_name: 'codex',
       project: '/tmp/codex-project',
       turns: 1,
+    })
+  })
+
+  describe('Codex archive titles', () => {
+    function setNames(names: Record<string, string | null>, version = 10) {
+      const dir = path.join(tmpDir, 'codex')
+      mkdirSync(dir, { recursive: true })
+      const state = new DatabaseSync(path.join(dir, `state_${version}.sqlite`))
+      try {
+        state.exec('CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, name TEXT, title TEXT)')
+        const set = state.prepare('INSERT OR REPLACE INTO threads VALUES (?, ?, ?)')
+        for (const [id, name] of Object.entries(names)) set.run(id, name, '# Selected text:')
+      } finally {
+        state.close()
+      }
+    }
+
+    function archive(sessionId: string, mode = 'disk') {
+      writeFileSync(transcriptPath, [
+        '{"timestamp":"2026-06-12T14:05:24.000Z","type":"session_meta","payload":{"cwd":"/tmp/project"}}',
+        '{"timestamp":"2026-06-12T14:05:25.000Z","type":"response_item","payload":{"type":"message","role":"user","content":"Review this plan"}}',
+        '{"timestamp":"2026-06-12T14:05:26.000Z","type":"event_msg","payload":{"type":"token_count","info":{"input_tokens":10,"output_tokens":5}}}',
+      ].join('\n') + '\n')
+      const result = mode === 'raw'
+        ? run(['--raw'], JSON.stringify({
+          sessionId, transcriptPath, agentName: 'codex', project: '/tmp/project',
+          startedAt: 1, endedAt: 2, durationMs: 1, turns: 1, model: null,
+          summary: 'Review this plan', summarySource: 'first_message', fileSize: 0, tools: [], skills: [],
+        }))
+        : run(['--session-id', sessionId, '--transcript-path', transcriptPath, '--agent-name', 'codex'])
+      expect(result.status, result.stderr).toBe(0)
+    }
+
+    const session = (id: string) => readDb(db =>
+      db.prepare('SELECT * FROM sessions WHERE session_id = ?').get(id) as Record<string, unknown>,
+    )
+
+    it.each(['raw', 'disk'])('archives the latest Codex name and subsequent rename via %s', mode => {
+      setNames({ a: 'Stale' }, 9)
+      setNames({ a: '  Generated name  ', b: 'Other thread' })
+      archive('a', mode)
+      expect(session('a')).toMatchObject({ summary: 'Generated name', summary_source: 'auto' })
+      setNames({ a: 'Renamed' })
+      archive('a', mode)
+      expect(session('a')).toMatchObject({ summary: 'Renamed', summary_source: 'auto' })
+    })
+
+    it('keeps the last known name when state is unavailable and ignores untitled placeholders', () => {
+      archive('a')
+      archive('b')
+      readDb(db => db.exec(`UPDATE sessions SET summary_source = 'auto',
+        summary = CASE session_id WHEN 'a' THEN 'Known name' ELSE '(untitled session)' END`))
+      archive('a')
+      archive('b')
+      expect(session('a')).toMatchObject({ summary: 'Known name', summary_source: 'auto' })
+      expect(session('b')).toMatchObject({ summary: 'Review this plan', summary_source: 'first_message' })
+    })
+
+    it('refreshes late names and renames on another thread’s Stop without changing other data', () => {
+      setNames({ a: '   ', b: null })
+      archive('a')
+      archive('b')
+      expect(session('a')).toMatchObject({ summary: 'Review this plan', summary_source: 'first_message' })
+      expect(run(['--session-id', 'other', '--transcript-path', transcriptPath]).status).toBe(0)
+      const other = session('other')
+      const first = session('a')
+      setNames({ a: 'Late name', other: 'Wrong agent', untracked: 'Never archived' })
+      archive('b', 'raw')
+      expect(session('a')).toEqual({ ...first, summary: 'Late name', summary_source: 'auto' })
+      setNames({ a: 'Renamed' })
+      archive('b')
+      expect(session('a')).toEqual({ ...first, summary: 'Renamed', summary_source: 'auto' })
+      expect(session('b')).toMatchObject({ summary: 'Review this plan', summary_source: 'first_message' })
+      expect(session('other')).toEqual(other)
+      expect(session('untracked')).toBeUndefined()
     })
   })
 

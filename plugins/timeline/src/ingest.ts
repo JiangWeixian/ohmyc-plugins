@@ -10,17 +10,24 @@ import os from 'node:os'
 import path from 'node:path'
 
 import type { ParsedSessionData } from '@ohmyc/timeline/schema'
+import { applyClaudeTitles } from './agents/claude/archive'
 import { addCodexReadSkills } from './agents/codex/skill'
+import { applyCodexNames } from './agents/codex/threads'
 import { parseCursorHook } from './agents/cursor/hooks'
+import { cursorTitles } from './agents/cursor/titles'
 import { hydrateCursor } from './agents/cursor/transcript'
 import { parseGrokHook } from './agents/grok/hooks'
-import { hydrateGrok } from './agents/grok/session'
+import { grokTitles, hydrateGrok } from './agents/grok/session'
 import { parseZcodeHook } from './agents/zcode/hooks'
+import { zcodeTitles } from './agents/zcode/titles'
 import { parseKimiHook } from './agents/kimi/hooks'
-import { hydrateKimi } from './agents/kimi/session'
+import { hydrateKimi, kimiTitles } from './agents/kimi/session'
 import { runAntigravityHook } from './agents/antigravity/hooks'
-import { detectHost } from './shared/collectors/identity'
+import { antigravityTitles, desktopStop } from './agents/antigravity/titles'
+import { object, text } from './shared/payload'
+import { detectHost, sessionKey } from './shared/collectors/identity'
 import { ingestEvents, replayPending } from './shared/collectors/ingest-event'
+import { applyCollectorTitles, type TitleReader } from './shared/collectors/titles'
 import type { CollectorEvent, Host } from './shared/collectors/types'
 
 const cli = cac('ohmyc-timeline-ingest')
@@ -80,14 +87,9 @@ cli.help()
 cli.parse()
 
 async function runDiskMode(sessionId: string, transcriptPath: string, agentName: string): Promise<void> {
-  const db = openDatabase()
-  try {
-    const parsed = parseTranscript(sessionId, transcriptPath, { agentName })
-    if (agentName === 'codex') addCodexReadSkills(parsed)
-    createWriter(db).writeSession(parsed)
-  } finally {
-    closeDatabase(db)
-  }
+  const parsed = parseTranscript(sessionId, transcriptPath, { agentName })
+  if (agentName === 'codex') addCodexReadSkills(parsed)
+  await archiveSession(parsed)
 }
 
 const transcriptUsageAgents = new Set(['claude', 'claude-cli', 'codex'])
@@ -110,8 +112,14 @@ function applyTranscriptUsage(data: ParsedSessionData): void {
 async function runRawMode(): Promise<void> {
   const data = await readJsonStdin('--raw') as ParsedSessionData
   applyTranscriptUsage(data)
+  await archiveSession(data)
+}
+
+async function archiveSession(data: ParsedSessionData): Promise<void> {
   const db = openDatabase()
   try {
+    if (data.agentName === 'codex') await applyCodexNames(db, data)
+    if (data.agentName === 'claude' || data.agentName === 'claude-cli') applyClaudeTitles(db, data)
     createWriter(db).writeSession(data)
   } finally {
     closeDatabase(db)
@@ -154,8 +162,19 @@ const hookParsers = {
   zcode: parseZcodeHook,
 }
 
+const titleReaders: Record<string, TitleReader> = {
+  cursor: cursorTitles,
+  zcode: zcodeTitles,
+  grok: grokTitles,
+  kimi: kimiTitles,
+  antigravity: antigravityTitles,
+}
+
 async function withCollectorWriter(
   action: (write: ReturnType<typeof createWriter>['writeSession']) => Promise<void>,
+  source?: CollectorEvent,
+  refresh = false,
+  hookTitle?: string,
 ): Promise<void> {
   let db: ReturnType<typeof openDatabase> | undefined
   let writer: ReturnType<typeof createWriter> | undefined
@@ -163,6 +182,13 @@ async function withCollectorWriter(
     await action(data => {
       db ??= openDatabase({ busyTimeoutMs: 100 })
       writer ??= createWriter(db)
+      if (data.agentName) {
+        const current = source && sessionKey(source.agent, source.nativeSessionId) === data.sessionId
+        const sync = Boolean(current && refresh)
+        const fallback = current ? hookTitle : undefined
+        const read = sync || !source || fallback ? titleReaders[data.agentName] : undefined
+        applyCollectorTitles(db, data, read, sync, fallback)
+      }
       return writer.writeSession(data)
     })
   } finally {
@@ -180,9 +206,14 @@ async function runHookMode(requestedHost: string): Promise<void> {
     : requestedHost as Host
   if (!host) fail('unable to detect native hook host')
   const home = collectorHome()
-  const archive = (events: CollectorEvent[]) => withCollectorWriter(async write => {
-    await ingestEvents(events, { home, hydrate, write })
-  })
+  const archive = (events: CollectorEvent[]) => {
+    const refresh = host === 'antigravity' ? desktopStop(input, events)
+      : host === 'zcode' ? object(input)?.hookEventName === 'Stop'
+      : events.some(event => event.needsHydration && !event.unresolvedParent)
+    return withCollectorWriter(async write => {
+      await ingestEvents(events, { home, hydrate, write })
+    }, events[0], refresh, host === 'kimi' ? text(object(input)?.session_title) : undefined)
+  }
   if (host === 'antigravity') return runAntigravityHook(input, home, archive)
   const events = await hookParsers[host](input, Date.now())
   if (!events.length) fail(`invalid ${host} hook payload`)

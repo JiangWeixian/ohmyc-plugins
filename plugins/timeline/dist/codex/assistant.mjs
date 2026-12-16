@@ -1,9 +1,6 @@
 #!/usr/bin/env node
 
 // src/agents/codex/assistant.ts
-import { readdirSync } from "node:fs";
-import { homedir as homedir2 } from "node:os";
-import path2 from "node:path";
 import { pathToFileURL } from "node:url";
 
 // src/shared/assistant/wire.ts
@@ -34,23 +31,50 @@ function sendAssistantEvents(socketPath, events, timeoutMs) {
 function object(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
 }
+function text(value) {
+  return typeof value === "string" && value.trim() ? value : void 0;
+}
+
+// src/agents/codex/threads.ts
+import { readdirSync } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { join } from "node:path";
+async function readCodexThreads(read) {
+  try {
+    const codexHome = process.env.CODEX_HOME || join(process.env.HOME || homedir2(), ".codex");
+    const versions = readdirSync(codexHome).map((name) => /^state_(\d+)\.sqlite$/.exec(name)).filter((match) => match !== null).sort((a, b) => Number(a[1]) - Number(b[1]));
+    const latest = versions.at(-1);
+    if (!latest) return;
+    const { DatabaseSync } = await import("node:sqlite");
+    const state = new DatabaseSync(join(codexHome, latest[0]), { readOnly: true });
+    try {
+      state.exec("BEGIN");
+      const names = state.prepare("SELECT name FROM threads WHERE id = ?");
+      return read((id) => text(names.get(id)?.name)?.trim(), state);
+    } finally {
+      state.close();
+    }
+  } catch {
+    return void 0;
+  }
+}
 
 // src/agents/codex/assistant.ts
 var DEADLINE_MS = 800;
 var TITLE_MAX = 120;
-var text = (value) => typeof value === "string" ? value.trim() : "";
+var text2 = (value) => typeof value === "string" ? value.trim() : "";
 function turnOrder(turnId) {
-  const id = text(turnId).toLowerCase();
+  const id = text2(turnId).toLowerCase();
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) return void 0;
   return { hostStartedAtMs: Number.parseInt(id.slice(0, 8) + id.slice(9, 13), 16), turnId: id };
 }
 var FINISHED = /* @__PURE__ */ new Map([["Stop", "replied"], ["Interrupt", "interrupted"]]);
 function frames(input, now, title = "") {
   const payload = object(input);
-  const sessionId = text(payload?.session_id);
-  const hook = text(payload?.hook_event_name);
+  const sessionId = text2(payload?.session_id);
+  const hook = text2(payload?.hook_event_name);
   if (!payload || !sessionId || !hook || payload.agent_id) return [];
-  const cwd = text(payload.cwd);
+  const cwd = text2(payload.cwd);
   const base = {
     key: { agent: "codex", sessionId },
     ...title ? { title } : {},
@@ -80,31 +104,18 @@ function frames(input, now, title = "") {
     ...base
   }];
 }
-var firstLine = (value) => text(value).split("\n")[0].slice(0, TITLE_MAX);
-async function threadTitle(sessionId, codexHome) {
-  try {
-    const versions = readdirSync(codexHome).map((name) => /^state_(\d+)\.sqlite$/.exec(name)).filter((match) => match !== null).sort((a, b) => Number(a[1]) - Number(b[1]));
-    const latest = versions.at(-1);
-    if (!latest) return "";
-    const { DatabaseSync } = await import("node:sqlite");
-    const db = new DatabaseSync(path2.join(codexHome, latest[0]), { readOnly: true });
-    try {
-      const row = db.prepare("SELECT COALESCE(NULLIF(name, ''), title) AS title FROM threads WHERE id = ?").get(sessionId);
-      return firstLine(row?.title);
-    } finally {
-      db.close();
-    }
-  } catch {
-    return "";
-  }
+var firstLine = (value) => text2(value).split("\n")[0].slice(0, TITLE_MAX);
+async function threadTitle(sessionId) {
+  return firstLine(await readCodexThreads(
+    (nameFor, state) => nameFor(sessionId) ?? state.prepare("SELECT title FROM threads WHERE id = ?").get(sessionId)?.title
+  ));
 }
 async function main() {
   setTimeout(() => process.exit(0), DEADLINE_MS).unref();
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
   const payload = object(JSON.parse(input));
-  const home = process.env.HOME || homedir2();
-  const title = await threadTitle(text(payload?.session_id), process.env.CODEX_HOME || path2.join(home, ".codex")) || firstLine(payload?.prompt);
+  const title = await threadTitle(text2(payload?.session_id)) || firstLine(payload?.prompt);
   const out = frames(payload, Date.now(), title);
   if (!out.length) return;
   await sendAssistantEvents(assistantSocketPath(), out, DEADLINE_MS);

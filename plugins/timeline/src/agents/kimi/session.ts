@@ -1,3 +1,4 @@
+import { lstatSync, readFileSync, realpathSync } from 'node:fs'
 import { readFile, realpath, stat } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -110,6 +111,50 @@ function inside(root: string, candidate: string): boolean {
   return relative !== '' && relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative)
 }
 
+function sessionIndex(raw: string) {
+  const entries = new Map<string, Record<string, unknown>>()
+  for (const line of raw.split('\n')) {
+    try {
+      const value = object(JSON.parse(line))
+      if (typeof value?.sessionId === 'string') entries.set(value.sessionId, value)
+    } catch { continue }
+  }
+  return entries
+}
+
+function sessionTitle(state: Record<string, unknown>) {
+  return state.titleKind === 'replaceable' ? null : text(state.title)?.trim()
+}
+
+export function kimiTitles(sessions: ReadonlyMap<string, string>) {
+  const titles = new Map<string, string | null>()
+  const home = process.env.KIMI_CODE_HOME ?? path.join(os.homedir(), '.kimi-code')
+  let root, entries
+  try {
+    root = path.join(realpathSync(home), 'sessions')
+    const index = path.join(home, 'session_index.jsonl')
+    if (!lstatSync(index).isFile()) return titles
+    entries = sessionIndex(readFileSync(index, 'utf8'))
+  } catch {
+    return titles
+  }
+  for (const id of sessions.keys()) {
+    const directory = text(entries.get(id)?.sessionDir)
+    if (!directory || !path.isAbsolute(directory) || path.basename(directory) !== id) continue
+    try {
+      const actual = realpathSync(directory)
+      if (!inside(root, actual) || path.basename(actual) !== id) continue
+      const file = path.join(actual, 'state.json')
+      if (!lstatSync(file).isFile()) continue
+      const state = object(JSON.parse(readFileSync(file, 'utf8')))
+      if (state?.id !== id) continue
+      const title = sessionTitle(state)
+      if (title !== undefined) titles.set(id, title)
+    } catch { continue }
+  }
+  return titles
+}
+
 export async function hydrateKimi(
   events: readonly CollectorEvent[],
   home = process.env.KIMI_CODE_HOME ?? path.join(os.homedir(), '.kimi-code'),
@@ -118,13 +163,7 @@ export async function hydrateKimi(
   if (!id || !events.some(event => event.needsHydration)) return []
   const index = await stableRead(path.join(home, 'session_index.jsonl'))
   if (!index) return []
-  let entry: Record<string, unknown> | undefined
-  for (const line of index.raw.split('\n')) {
-    try {
-      const value = object(JSON.parse(line))
-      if (value?.sessionId === id) entry = value
-    } catch {}
-  }
+  const entry = sessionIndex(index.raw).get(id)
   const directory = text(entry?.sessionDir)
   if (!directory || !path.isAbsolute(directory) || path.basename(directory) !== id) return []
   const sessionsRoot = await realpath(path.join(home, 'sessions')).catch(() => '')
@@ -157,7 +196,7 @@ export async function hydrateKimi(
     const hasChildren = agents && Object.keys(agents).some(agent => agent !== 'main')
     return kimiEvent(id, observedAt, {
       ...facts, sourceAt: Math.max(event.sourceAt ?? 0, wire.mtimeMs),
-      title: text(metadata.title), transcriptPath: actualWire, fileSize: wire.size,
+      title: sessionTitle(metadata) ?? undefined, transcriptPath: actualWire, fileSize: wire.size,
       usage: event.usage ? { ...event.usage, status: hasChildren && event.usage.status === 'complete' ? 'partial' : event.usage.status } : undefined,
     })
   })
