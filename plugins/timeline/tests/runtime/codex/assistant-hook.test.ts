@@ -94,7 +94,7 @@ describe('Codex assistant hook process', () => {
     return home
   }
 
-  async function receive(home: string, input: string) {
+  async function receive(home: string, ...inputs: string[]) {
     let data = ''
     const server = createServer(socket => {
       socket.setEncoding('utf8').on('data', chunk => { data += chunk })
@@ -102,12 +102,63 @@ describe('Codex assistant hook process', () => {
     server.listen(path.join(home, 'assistant-events.sock'))
     await once(server, 'listening')
     try {
-      expect(await run(home, input)).toEqual({ code: 0, stdout: '' })
+      for (const input of inputs) expect(await run(home, input)).toEqual({ code: 0, stdout: '' })
     } finally {
       await new Promise<void>(resolve => server.close(() => resolve()))
     }
-    return data.trim().split('\n').map(line => JSON.parse(line))
+    return data.trim().split('\n').filter(Boolean).map(line => JSON.parse(line))
   }
+
+  const fork = JSON.stringify({ ...base, hook_event_name: 'SessionStart', source: 'fork' })
+  const suggestion = 'This is an app-generated request for a suggested [fixture]'
+  const submit = { ...base, hook_event_name: 'UserPromptSubmit', turn_id: TURN, prompt: suggestion }
+  const event = (hook: string, turn = TURN) => JSON.stringify({ ...base, hook_event_name: hook, turn_id: turn })
+  const end = JSON.stringify({ ...base, hook_event_name: 'SessionEnd' })
+
+  it('keeps a suggestion fork off the socket across hook processes until SessionEnd', async () => {
+    const home = tempHome()
+    const events = await receive(home, fork, JSON.stringify(submit), event('PreModelRequest'),
+      event('Interrupt'), event('Stop'), end)
+    expect(events).toEqual([])
+    expect(await receive(home, event('Interrupt'))).toMatchObject([
+      { open: true }, { type: 'turnFinished', outcome: 'interrupted' },
+    ])
+  })
+
+  it('isolates the sample from other sessions and later real turns in the same session', async () => {
+    const next = '018bcfe5-6801-7000-8000-000000000003'
+    const other = '018bcfe5-6800-7000-8000-000000000004'
+    const events = await receive(tempHome(), fork,
+      JSON.stringify({ ...submit, session_id: other }), JSON.stringify(submit),
+      JSON.stringify({ ...submit, turn_id: next, prompt: 'Accept suggestion' }),
+      event('Interrupt'), event('PreModelRequest', next), event('Stop', next), end)
+    expect(events).toMatchObject([
+      { key: { sessionId: other }, title: suggestion },
+      { key: { sessionId: SESSION }, title: 'Accept suggestion' },
+      { open: true }, { type: 'turnStarted', turnOrder: { turnId: next } },
+      { open: true }, { type: 'turnFinished', outcome: 'replied', turnOrder: { turnId: next } },
+      { open: false },
+    ])
+  })
+
+  it('keeps quoted prompts and genuine interrupts on ordinary temporary forks', async () => {
+    const events = await receive(tempHome(), fork,
+      JSON.stringify({ ...submit, prompt: `Explain this quote: ${suggestion}` }), event('Interrupt'))
+    expect(events).toMatchObject([
+      { open: true }, { open: true }, { type: 'turnFinished', outcome: 'interrupted' },
+    ])
+  })
+
+  it.each([
+    ['startup', null],
+    ['fork', '/work/rollout.jsonl'],
+    ['fork', undefined],
+  ])('keeps the same prompt with source %s and transcript %s', async (source, transcript_path) => {
+    const start = JSON.stringify({ ...base, hook_event_name: 'SessionStart', source, transcript_path })
+    expect(await receive(tempHome(), start, JSON.stringify({ ...submit, transcript_path }))).toMatchObject([
+      { open: true }, { open: true, title: suggestion },
+    ])
+  })
 
   it.each([
     { hook: 'UserPromptSubmit', name: 'Renamed thread', expected: 'Renamed thread' },
