@@ -1,5 +1,12 @@
 # @ohmyc/timeline-plugin
 
+## 2.2.2
+
+### Patch Changes
+
+- 50224ba: Keep Codex background prompt suggestions out of the assistant panel so
+  they no longer appear as unread interrupted sessions.
+
 ## 2.2.1
 
 ### Patch Changes
