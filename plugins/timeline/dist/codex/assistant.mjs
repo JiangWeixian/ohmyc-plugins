@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 
 // src/agents/codex/assistant.ts
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join as join2 } from "node:path";
 import { pathToFileURL } from "node:url";
 
 // src/shared/assistant/wire.ts
@@ -62,10 +64,11 @@ async function readCodexThreads(read) {
 // src/agents/codex/assistant.ts
 var DEADLINE_MS = 800;
 var TITLE_MAX = 120;
+var UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 var text2 = (value) => typeof value === "string" ? value.trim() : "";
 function turnOrder(turnId) {
   const id = text2(turnId).toLowerCase();
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) return void 0;
+  if (!UUID_V7.test(id)) return void 0;
   return { hostStartedAtMs: Number.parseInt(id.slice(0, 8) + id.slice(9, 13), 16), turnId: id };
 }
 var FINISHED = /* @__PURE__ */ new Map([["Stop", "replied"], ["Interrupt", "interrupted"]]);
@@ -110,12 +113,46 @@ async function threadTitle(sessionId) {
     (nameFor, state) => nameFor(sessionId) ?? state.prepare("SELECT title FROM threads WHERE id = ?").get(sessionId)?.title
   ));
 }
+function skipSuggestion(payload) {
+  const { session_id: id, hook_event_name: hook, transcript_path: transcript } = payload;
+  if (typeof id !== "string" || !UUID_V7.test(id)) return false;
+  const dir = join2(dirname(assistantSocketPath()), "codex-forks");
+  const file = join2(dir, id);
+  try {
+    if (hook === "SessionStart" && payload.source === "fork" && transcript === null) {
+      mkdirSync(dir, { recursive: true, mode: 448 });
+      writeFileSync(file, JSON.stringify({ pending: true }), { mode: 384 });
+      return true;
+    }
+    if (!existsSync(file)) return false;
+    const state = object(JSON.parse(readFileSync(file, "utf8")));
+    if (!state) return false;
+    if (hook === "SessionEnd" || hook === "SessionStart") {
+      unlinkSync(file);
+      return hook === "SessionEnd" && !state.reported;
+    }
+    const turnId = turnOrder(payload.turn_id)?.turnId;
+    if (state.pending) {
+      if (hook !== "UserPromptSubmit" || transcript !== null || !turnId || typeof payload.prompt !== "string" || !payload.prompt.startsWith("This is an app-generated request for a suggested ")) {
+        unlinkSync(file);
+        return false;
+      }
+      writeFileSync(file, JSON.stringify({ turnId }));
+      return true;
+    }
+    if (turnId && turnId === state.turnId) return true;
+    if (!state.reported) writeFileSync(file, JSON.stringify({ turnId: state.turnId, reported: true }));
+  } catch {
+  }
+  return false;
+}
 async function main() {
   setTimeout(() => process.exit(0), DEADLINE_MS).unref();
   let input = "";
   for await (const chunk of process.stdin) input += chunk;
   const payload = object(JSON.parse(input));
-  const title = await threadTitle(text2(payload?.session_id)) || firstLine(payload?.prompt);
+  if (!payload || payload.agent_id || skipSuggestion(payload)) return;
+  const title = await threadTitle(text2(payload.session_id)) || firstLine(payload.prompt);
   const out = frames(payload, Date.now(), title);
   if (!out.length) return;
   await sendAssistantEvents(assistantSocketPath(), out, DEADLINE_MS);

@@ -3,14 +3,17 @@
 // Runs as a Codex hook: reads one hook payload on stdin and writes NDJSON
 // frames to OhMyC's event socket. It must never affect the turn, so it
 // prints nothing and always exits 0, whether or not OhMyC is listening.
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { assistantSocketPath, sendAssistantEvents, type TurnOrder } from '../../shared/assistant/wire'
-import { object } from '../../shared/payload'
+import { object, type Payload } from '../../shared/payload'
 import { readCodexThreads } from './threads'
 
 // SessionEnd hooks are killed after one second.
 const DEADLINE_MS = 800
 const TITLE_MAX = 120
+const UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 const text = (value: unknown) => (typeof value === 'string' ? value.trim() : '')
 
@@ -21,7 +24,7 @@ const text = (value: unknown) => (typeof value === 'string' ? value.trim() : '')
  */
 export function turnOrder(turnId: unknown): TurnOrder | undefined {
   const id = text(turnId).toLowerCase()
-  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id)) return undefined
+  if (!UUID_V7.test(id)) return undefined
   return { hostStartedAtMs: Number.parseInt(id.slice(0, 8) + id.slice(9, 13), 16), turnId: id }
 }
 
@@ -73,13 +76,51 @@ async function threadTitle(sessionId: string) {
   ))
 }
 
+// Desktop thread/sample starts a temporary fork. Its prediction trigger is
+// absent from hooks, so wait for the first prompt before reporting the fork.
+function skipSuggestion(payload: Payload): boolean {
+  const { session_id: id, hook_event_name: hook, transcript_path: transcript } = payload
+  if (typeof id !== 'string' || !UUID_V7.test(id)) return false
+  const dir = join(dirname(assistantSocketPath()), 'codex-forks')
+  const file = join(dir, id)
+  try {
+    if (hook === 'SessionStart' && payload.source === 'fork' && transcript === null) {
+      mkdirSync(dir, { recursive: true, mode: 0o700 })
+      writeFileSync(file, JSON.stringify({ pending: true }), { mode: 0o600 })
+      return true
+    }
+    if (!existsSync(file)) return false
+    const state = object(JSON.parse(readFileSync(file, 'utf8')))
+    if (!state) return false
+    if (hook === 'SessionEnd' || hook === 'SessionStart') {
+      unlinkSync(file)
+      return hook === 'SessionEnd' && !state.reported
+    }
+
+    const turnId = turnOrder(payload.turn_id)?.turnId
+    if (state.pending) {
+      if (hook !== 'UserPromptSubmit' || transcript !== null || !turnId || typeof payload.prompt !== 'string'
+        || !payload.prompt.startsWith('This is an app-generated request for a suggested ')) {
+        unlinkSync(file)
+        return false
+      }
+      writeFileSync(file, JSON.stringify({ turnId }))
+      return true
+    }
+    if (turnId && turnId === state.turnId) return true
+    if (!state.reported) writeFileSync(file, JSON.stringify({ turnId: state.turnId, reported: true }))
+  } catch {}
+  return false
+}
+
 async function main() {
   // Whatever happens, never outlive the hook's time budget.
   setTimeout(() => process.exit(0), DEADLINE_MS).unref()
   let input = ''
   for await (const chunk of process.stdin) input += chunk
   const payload = object(JSON.parse(input))
-  const title = await threadTitle(text(payload?.session_id)) || firstLine(payload?.prompt)
+  if (!payload || payload.agent_id || skipSuggestion(payload)) return
+  const title = await threadTitle(text(payload.session_id)) || firstLine(payload.prompt)
   const out = frames(payload, Date.now(), title)
   if (!out.length) return
   await sendAssistantEvents(assistantSocketPath(), out, DEADLINE_MS)

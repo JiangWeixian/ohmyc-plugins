@@ -141,9 +141,12 @@ describe('Codex assistant hook process', () => {
     ])
   })
 
-  it('keeps quoted prompts and genuine interrupts on ordinary temporary forks', async () => {
-    const events = await receive(tempHome(), fork,
-      JSON.stringify({ ...submit, prompt: `Explain this quote: ${suggestion}` }), event('Interrupt'))
+  it.each([
+    ['a quote', { prompt: `Explain this quote: ${suggestion}` }],
+    ['leading whitespace', { prompt: ` ${suggestion}` }],
+    ['no transcript field', { transcript_path: undefined }],
+  ])('keeps temporary forks and real interrupts when the first prompt has %s', async (_, fields) => {
+    const events = await receive(tempHome(), fork, JSON.stringify({ ...submit, ...fields }), event('Interrupt'))
     expect(events).toMatchObject([
       { open: true }, { open: true }, { type: 'turnFinished', outcome: 'interrupted' },
     ])
