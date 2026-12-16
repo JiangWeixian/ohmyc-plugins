@@ -34,6 +34,9 @@
       ],
     },
   },
+  "patchedDependencies": {
+    "@ohmyc/timeline@../../vendor/ohmyc-timeline-usage-v5-8b84a5e640bd.tgz": "patches/ohmyc-timeline-stream.patch",
+  },
   "packages": {
     "@ai-sdk/provider": ["@ai-sdk/provider@3.0.8", "", { "dependencies": { "json-schema": "^0.4.0" } }, "sha512-oGMAgGoQdBXbZqNG0Ze56CHjDZ1IDYOwGYxYjO5KLSlz5HiNQ9udIXsPZ61VWaHGZ5XW/jyjmr6t2xz2jGVwbQ=="],
 

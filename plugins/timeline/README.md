@@ -38,7 +38,9 @@ are tested versions, not claimed minimum versions.
   runtimes. If `node` is unavailable, native hooks fail open and cannot record
   the event.
 - Bun 1.3.x when building from source or running the development test suite.
-- `jq` is optional. Hook scripts use it for a faster transcript parse and fall back to Node when it is unavailable.
+- `jq` is optional. Claude Code and Codex use Node when it is unavailable.
+  For transcripts of 8 MiB or more, the shared Stop hook can skip the
+  `jq` pass when it can verify the session and preserve the same output.
 - One supported host: Claude Code, Codex, Cursor CLI, Grok Build, Kimi Code CLI, ZCode, OpenCode, or Antigravity.
 - Cursor and ZCode record token status as unavailable; Grok records complete or partial
   usage only when its validated session usage file provides it. This integration

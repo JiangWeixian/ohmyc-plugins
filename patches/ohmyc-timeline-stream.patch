@@ -1,0 +1,162 @@
+diff --git a/dist/chunk-FYCCZAWM.js b/dist/chunk-FYCCZAWM.js
+--- a/dist/chunk-FYCCZAWM.js
++++ b/dist/chunk-FYCCZAWM.js
+@@ -5,3 +5,3 @@
+ // src/ingest.ts
+-import { readFileSync, statSync } from "fs";
++import { closeSync, openSync, readSync, statSync } from "fs";
+ import os from "os";
+@@ -48,5 +48,30 @@
+ function parseUsageEvents(content, source) {
+-  if (!["codex", "claude", "claude-cli"].includes(source)) {
+-    return { events: [], status: "unavailable" };
+-  }
++  return readRows(content.split("\n"), source);
++}
++function* transcriptLines(file) {
++  const fd = openSync(file, "r");
++  try {
++    let buffer = Buffer.allocUnsafe(256 * 1024);
++    let pending = 0;
++    while (true) {
++      const count = readSync(fd, buffer, pending, buffer.length - pending, null);
++      const chunk = buffer.subarray(0, pending + count);
++      if (!count) {
++        if (pending) yield chunk.toString("utf8");
++        return;
++      }
++      let start = 0;
++      for (let end; (end = chunk.indexOf(10, start)) !== -1; start = end + 1) {
++        yield chunk.toString("utf8", start, end);
++      }
++      pending = chunk.length - start;
++      if (pending === buffer.length) buffer = Buffer.allocUnsafe(pending * 2);
++      chunk.copy(buffer, 0, start);
++    }
++  } finally {
++    closeSync(fd);
++  }
++}
++function readRows(lines, source, transcriptPath, visit) {
++  const supported = ["codex", "claude", "claude-cli"].includes(source);
+   let partial = false;
+@@ -56,3 +81,3 @@
+   const events = /* @__PURE__ */ new Map();
+-  for (const line of content.split("\n")) {
++  for (const line of lines) {
+     const position = offset;
+@@ -66,2 +91,10 @@
+     } catch {
++      if (visit) {
++        try {
++          row = record(JSON.parse(line.trim()));
++        } catch {
++          console.error(`Malformed JSON line in ${transcriptPath}: ${line.trim().slice(0, 200)}`);
++        }
++        if (row) visit(row);
++      }
+       partial = true;
+@@ -69,3 +102,4 @@
+     }
+-    if (!row) {
++    if (row) visit?.(row);
++    if (!row || !supported) {
+       continue;
+@@ -122,2 +156,3 @@
+   }
++  if (!supported) return { events: [], status: "unavailable" };
+   return { events: [...events.values()], status: partial ? "partial" : events.size > 0 ? "complete" : "unavailable" };
+@@ -129,3 +164,3 @@
+   if (agentName === "codex") {
+-    return parseCodexTranscript(sessionId, transcriptPath);
++    return parseCodexTranscript(sessionId, transcriptPath, options?.onCodexRecord);
+   }
+@@ -133,5 +168,2 @@
+   const fileSize = fileStat.size;
+-  const buffer = readFileSync(transcriptPath);
+-  const content = buffer.toString("utf8");
+-  const lines = content.split("\n");
+   let firstTimestamp = null;
+@@ -146,14 +178,3 @@
+   let model = null;
+-  for (const line of lines) {
+-    const trimmed = line.trim();
+-    if (!trimmed) {
+-      continue;
+-    }
+-    let parsed;
+-    try {
+-      parsed = JSON.parse(trimmed);
+-    } catch {
+-      console.error(`Malformed JSON line in ${transcriptPath}: ${trimmed.slice(0, 200)}`);
+-      continue;
+-    }
++  const usageDetails = readRows(transcriptLines(transcriptPath), agentName, transcriptPath, (parsed) => {
+     const timestamp = parsed.timestamp;
+@@ -189,3 +210,3 @@
+         }
+-        usageRecords.push(parsed);
++        if (message.usage) usageRecords.push({ type, message: { role: message.role, id: message.id, usage: message.usage } });
+         const content2 = message.content;
+@@ -214,3 +235,3 @@
+     }
+-  }
++  });
+   if (summary === null && firstUserMessage !== null) {
+@@ -234,3 +255,3 @@
+     ...collectClaudeUsage(usageRecords),
+-    usageDetails: parseUsageEvents(content, agentName),
++    usageDetails,
+     summary,
+@@ -244,6 +265,5 @@
+ }
+-function parseCodexTranscript(sessionId, transcriptPath) {
++function parseCodexTranscript(sessionId, transcriptPath, onCodexRecord) {
+   const fileStat = statSync(transcriptPath);
+   const fileSize = fileStat.size;
+-  const lines = readFileSync(transcriptPath, "utf8").split("\n");
+   let firstTimestamp = null;
+@@ -259,14 +279,4 @@
+   const skills = /* @__PURE__ */ new Set();
+-  for (const line of lines) {
+-    const trimmed = line.trim();
+-    if (!trimmed) {
+-      continue;
+-    }
+-    let parsed;
+-    try {
+-      parsed = JSON.parse(trimmed);
+-    } catch {
+-      console.error(`Malformed JSON line in ${transcriptPath}: ${trimmed.slice(0, 200)}`);
+-      continue;
+-    }
++  const usageDetails = readRows(transcriptLines(transcriptPath), "codex", transcriptPath, (parsed) => {
++    onCodexRecord?.(parsed);
+     const timestamp = parsed.timestamp;
+@@ -289,3 +299,3 @@
+     if (!payload) {
+-      continue;
++      return;
+     }
+@@ -311,3 +321,3 @@
+     if (parsed.type !== "response_item") {
+-      continue;
++      return;
+     }
+@@ -335,3 +345,3 @@
+     }
+-  }
++  });
+   const summary = firstUserMessage ? truncateSummary(firstUserMessage) : "(untitled session)";
+@@ -343,3 +353,3 @@
+     agentName: "codex",
+-    usageDetails: parseUsageEvents(readFileSync(transcriptPath, "utf8"), "codex"),
++    usageDetails,
+     startedAt,
+diff --git a/dist/ingest.d.ts b/dist/ingest.d.ts
+--- a/dist/ingest.d.ts
++++ b/dist/ingest.d.ts
+@@ -7,2 +7,3 @@
+     agentName?: string | null;
++    onCodexRecord?: (row: unknown) => void;
+ }

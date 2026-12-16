@@ -162,6 +162,42 @@ describe('dist/ingest.mjs (node entry)', () => {
     })
   })
 
+  it('keeps byte offsets and cumulative deltas across a long UTF-8 record and malformed JSONL', () => {
+    const usage = (input: number) => JSON.stringify({
+      type: 'event_msg', timestamp: '2026-06-12T14:05:40.000Z',
+      payload: { type: 'token_count', info: { input_tokens: input, output_tokens: 2 } },
+    })
+    const header = JSON.stringify({
+      type: 'turn_context', payload: { model: 'demo', context: '界'.repeat(200_000) },
+    }) + '\r\n'
+    const prefix = header + usage(5) + '\r\n{broken\r\n'
+    writeFileSync(transcriptPath, prefix + usage(12))
+
+    const result = run(['--session-id', 'long', '--transcript-path', transcriptPath, '--agent-name', 'codex'])
+    expect(result.status, result.stderr).toBe(0)
+    expect(readDb(db => db.prepare(
+      'SELECT event_key, tokens_input, model FROM token_usage_events ORDER BY tokens_input',
+    ).all())).toEqual([
+      { event_key: `line:${Buffer.byteLength(header)}`, tokens_input: 5, model: 'demo' },
+      { event_key: `line:${Buffer.byteLength(prefix)}`, tokens_input: 7, model: 'demo' },
+    ])
+    expect(readDb(db => db.prepare('SELECT status FROM usage_event_coverage').get())).toEqual({ status: 'partial' })
+  })
+
+  it('counts the final usage once per Claude message ID across large records', () => {
+    const message = (input: number) => JSON.stringify({
+      type: 'assistant', timestamp: '2026-06-12T14:05:40.000Z',
+      message: { role: 'assistant', id: 'same', content: 'x'.repeat(300_000), usage: { input_tokens: input } },
+    })
+    writeFileSync(transcriptPath, [message(6), message(9)].join('\n'))
+
+    const result = run(['--session-id', 'session-aaa', '--transcript-path', transcriptPath])
+    expect(result.status, result.stderr).toBe(0)
+    expect(readDb(db => db.prepare('SELECT tokens_input FROM sessions').get())).toEqual({ tokens_input: 9 })
+    expect(readDb(db => db.prepare('SELECT event_key, tokens_input FROM token_usage_events').all()))
+      .toEqual([{ event_key: 'message:same', tokens_input: 9 }])
+  })
+
   describe('Codex archive titles', () => {
     function setNames(names: Record<string, string | null>, version = 10) {
       const dir = path.join(tmpDir, 'codex')

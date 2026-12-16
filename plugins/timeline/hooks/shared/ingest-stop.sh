@@ -6,10 +6,11 @@ cat > "$TMP_FILE" || exit 0
 
 HOST=legacy
 if command -v node >/dev/null 2>&1; then
-  HOST=$(node --no-warnings "$SCRIPT_DIR/../../dist/ingest.mjs" --detect-host < "$TMP_FILE" 2>/dev/null) || HOST=legacy
+  HOST=$(node --no-warnings "$SCRIPT_DIR/../../dist/ingest.mjs" --stop < "$TMP_FILE" 2>/dev/null) || HOST=legacy
 fi
 
 case "$HOST" in
+  archived) exit 0 ;;
   cursor|grok|kimi|zcode)
     "$SCRIPT_DIR/ingest-event.sh" < "$TMP_FILE"
     ;;
