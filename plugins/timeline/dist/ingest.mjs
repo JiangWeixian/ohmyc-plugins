@@ -6,7 +6,7 @@ function totalSessionTokens(session) {
 }
 
 // ../../node_modules/.bun/@ohmyc+timeline@..+..+vendor+ohmyc-timeline-usage-v5-8b84a5e640bd.tgz/node_modules/@ohmyc/timeline/dist/chunk-HH4GFJS4.js
-function storeUsageDetails(db, session, details, ingestedAt) {
+function storeUsageDetails(db, session, details, ingestedAt, carriedTokens) {
   const insertUsage = db.prepare(`INSERT INTO token_usage_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(source, session_id, event_key) DO UPDATE SET
     occurred_at=excluded.occurred_at, tokens_input=excluded.tokens_input,
@@ -18,9 +18,9 @@ function storeUsageDetails(db, session, details, ingestedAt) {
     reconciled_total=excluded.reconciled_total, updated_at=excluded.updated_at`);
   const source = session.agent_name ?? "unknown";
   const total = totalSessionTokens(session);
-  const eventTotal = details.events.reduce((sum, e) => sum + e.tokensInput + e.tokensOutput + e.tokensCached, 0);
+  const eventTotal = details.events.reduce((sum, e) => sum + e.tokensInput + e.tokensOutput + e.tokensCached, carriedTokens ?? 0);
   const status = details.status === "complete" && total !== eventTotal ? "partial" : details.status;
-  if (status === "complete") {
+  if (status === "complete" && carriedTokens === void 0) {
     clearUsage.run(source, session.session_id);
   }
   for (const e of details.events) {
@@ -54,12 +54,13 @@ function createWriter(db) {
   const deleteSkills = db.prepare("DELETE FROM session_skills WHERE session_id = ?");
   const insertSkill = db.prepare("INSERT OR REPLACE INTO session_skills (session_id, skill_name) VALUES (?, ?)");
   return {
-    writeSession(data) {
+    writeSession(data, options) {
       const existingRow = checkExisting.get(data.sessionId);
       const sessionsInserted = existingRow ? 0 : 1;
       const sessionsUpdated = existingRow ? 1 : 0;
       const ingestedAt = Date.now();
       const transaction = db.transaction(() => {
+        options?.beforeWrite?.(ingestedAt);
         upsertSession.run(
           data.sessionId,
           data.project,
@@ -86,7 +87,7 @@ function createWriter(db) {
             tokens_input: data.tokensInput,
             tokens_output: data.tokensOutput,
             tokens_cached: data.tokensCached
-          }, data.usageDetails, ingestedAt);
+          }, data.usageDetails, ingestedAt, options?.carriedTokens);
         }
         deleteTools.run(data.sessionId);
         for (const tool of data.tools) {
@@ -147,13 +148,14 @@ function count(value) {
 }
 var record = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
 var count2 = (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
-function* transcriptLines(file) {
+function* transcriptLines(file, position = 0) {
   const fd = openSync(file, "r");
   try {
     let buffer = Buffer.allocUnsafe(256 * 1024);
     let pending = 0;
     while (true) {
-      const count3 = readSync(fd, buffer, pending, buffer.length - pending, null);
+      const count3 = readSync(fd, buffer, pending, buffer.length - pending, position);
+      position += count3;
       const chunk = buffer.subarray(0, pending + count3);
       if (!count3) {
         if (pending) yield chunk.toString("utf8");
@@ -171,12 +173,12 @@ function* transcriptLines(file) {
     closeSync(fd);
   }
 }
-function readRows(lines, source, transcriptPath, visit) {
+function readRows(lines, source, transcriptPath, visit, resume) {
   const supported = ["codex", "claude", "claude-cli"].includes(source);
   let partial = false;
-  let model = null;
-  let offset = 0;
-  let previous = { input: 0, output: 0, cached: 0 };
+  let model = resume?.model ?? null;
+  let offset = resume?.fileSize ?? 0;
+  let previous = { input: resume?.tokensInput ?? 0, output: resume?.tokensOutput ?? 0, cached: resume?.tokensCached ?? 0 };
   const events = /* @__PURE__ */ new Map();
   for (const line of lines) {
     const position = offset;
@@ -254,26 +256,27 @@ function readRows(lines, source, transcriptPath, visit) {
     }
   }
   if (!supported) return { events: [], status: "unavailable" };
-  return { events: [...events.values()], status: partial ? "partial" : events.size > 0 ? "complete" : "unavailable" };
+  return { events: [...events.values()], status: partial ? "partial" : resume || events.size > 0 ? "complete" : "unavailable" };
 }
 function parseTranscript(sessionId, transcriptPath, options) {
   const agentName = options?.agentName ?? "claude";
   if (agentName === "codex") {
-    return parseCodexTranscript(sessionId, transcriptPath, options?.onCodexRecord);
+    return parseCodexTranscript(sessionId, transcriptPath, options);
   }
   const fileStat = statSync(transcriptPath);
   const fileSize = fileStat.size;
-  let firstTimestamp = null;
-  let lastTimestamp = null;
-  let turns = 0;
-  let firstUserMessage = null;
+  const resume = options?.resume;
+  let firstTimestamp = resume?.startedAt ?? null;
+  let lastTimestamp = resume?.endedAt ?? null;
+  let turns = resume?.turns ?? 0;
+  let firstUserMessage = turns ? resume.summary : null;
   const usageRecords = [];
-  const toolCounts = /* @__PURE__ */ new Map();
-  const skills = /* @__PURE__ */ new Set();
-  let summary = null;
-  let summarySource = "first_message";
-  let model = null;
-  const usageDetails = readRows(transcriptLines(transcriptPath), agentName, transcriptPath, (parsed) => {
+  const toolCounts = new Map(resume?.tools.map((tool) => [tool.toolName, tool.callCount]));
+  const skills = new Set(resume?.skills);
+  let summary = resume?.summarySource === "auto" && (turns || resume.summary !== "(untitled session)") ? resume.summary : null;
+  let summarySource = summary === null ? "first_message" : "auto";
+  let model = resume?.model ?? null;
+  const usageDetails = readRows(transcriptLines(transcriptPath, resume?.fileSize), agentName, transcriptPath, (parsed) => {
     const timestamp2 = parsed.timestamp;
     if (typeof timestamp2 === "string") {
       const ts = new Date(timestamp2).getTime();
@@ -330,7 +333,7 @@ function parseTranscript(sessionId, transcriptPath, options) {
         summarySource = "auto";
       }
     }
-  });
+  }, resume);
   if (summary === null && firstUserMessage !== null) {
     summary = truncateSummary(firstUserMessage);
   }
@@ -360,21 +363,21 @@ function parseTranscript(sessionId, transcriptPath, options) {
     model
   };
 }
-function parseCodexTranscript(sessionId, transcriptPath, onCodexRecord) {
+function parseCodexTranscript(sessionId, transcriptPath, { onCodexRecord, resume }) {
   const fileStat = statSync(transcriptPath);
   const fileSize = fileStat.size;
-  let firstTimestamp = null;
-  let lastTimestamp = null;
-  let project2 = "unknown";
-  let model = null;
-  let firstUserMessage = null;
-  let turns = 0;
-  let tokensInput = 0;
-  let tokensOutput = 0;
-  let tokensCached = 0;
-  const toolCounts = /* @__PURE__ */ new Map();
-  const skills = /* @__PURE__ */ new Set();
-  const usageDetails = readRows(transcriptLines(transcriptPath), "codex", transcriptPath, (parsed) => {
+  let firstTimestamp = resume?.startedAt ?? null;
+  let lastTimestamp = resume?.endedAt ?? null;
+  let project2 = resume?.project ?? "unknown";
+  let model = resume?.model ?? null;
+  let firstUserMessage = resume?.turns ? resume.summary : null;
+  let turns = resume?.turns ?? 0;
+  let tokensInput = resume?.tokensInput ?? 0;
+  let tokensOutput = resume?.tokensOutput ?? 0;
+  let tokensCached = resume?.tokensCached ?? 0;
+  const toolCounts = new Map(resume?.tools.map((tool) => [tool.toolName, tool.callCount]));
+  const skills = new Set(resume?.skills);
+  const usageDetails = readRows(transcriptLines(transcriptPath, resume?.fileSize), "codex", transcriptPath, (parsed) => {
     onCodexRecord?.(parsed);
     const timestamp2 = parsed.timestamp;
     if (typeof timestamp2 === "string") {
@@ -440,7 +443,7 @@ function parseCodexTranscript(sessionId, transcriptPath, onCodexRecord) {
         }
       }
     }
-  });
+  }, resume);
   const summary = firstUserMessage ? truncateSummary(firstUserMessage) : "(untitled session)";
   const startedAt = firstTimestamp ?? Date.now();
   const endedAt = lastTimestamp ?? Date.now();
@@ -1366,7 +1369,7 @@ var cac = (name = "") => new CAC(name);
 
 // src/ingest.ts
 import { spawnSync } from "node:child_process";
-import { lstatSync as lstatSync4 } from "node:fs";
+import { lstatSync as lstatSync5 } from "node:fs";
 import os7 from "node:os";
 import path13 from "node:path";
 
@@ -1449,8 +1452,8 @@ function scanTitles(id, file, state, budget = Infinity) {
     }
     const head = Buffer.allocUnsafe(Math.min(4096, stat4.size));
     if (readSync2(fd, head, 0, head.length, 0) !== head.length) return;
-    const fingerprint = () => createHash("sha256").update(head.subarray(0, state.offset)).digest("hex");
-    if (state.ino !== stat4.ino || stat4.size <= state.offset || state.head !== fingerprint()) state.offset = 0;
+    const fingerprint2 = () => createHash("sha256").update(head.subarray(0, state.offset)).digest("hex");
+    if (state.ino !== stat4.ino || stat4.size <= state.offset || state.head !== fingerprint2()) state.offset = 0;
     state.ino = stat4.ino;
     state.mtime = stat4.mtimeMs;
     const start = state.offset;
@@ -1480,7 +1483,7 @@ function scanTitles(id, file, state, budget = Infinity) {
         }
       }
     }
-    state.head = fingerprint();
+    state.head = fingerprint2();
     return { bytes: state.offset - start, complete: state.offset === stat4.size };
   } catch {
     return void 0;
@@ -1537,11 +1540,30 @@ function applyClaudeTitles(db, data) {
     })();
   }
 }
+function carryClaudeUsage(db, data, resume) {
+  const previous = db.prepare(`
+    SELECT tokens_input, tokens_output, tokens_cached FROM token_usage_events
+    WHERE source = ? AND session_id = ? AND event_key = ?
+  `);
+  const carried = { ...resume };
+  for (const event of data.usageDetails?.events ?? []) {
+    if (!event.eventKey.startsWith("message:")) continue;
+    const old = previous.get(data.agentName, data.sessionId, event.eventKey);
+    if (!old) continue;
+    carried.tokensInput -= old.tokens_input;
+    carried.tokensOutput -= old.tokens_output;
+    carried.tokensCached -= old.tokens_cached;
+  }
+  data.tokensInput += carried.tokensInput;
+  data.tokensOutput += carried.tokensOutput;
+  data.tokensCached += carried.tokensCached;
+  return carried;
+}
 
 // src/agents/codex/skill.ts
-function codexJqGuard() {
-  let turnCwd;
-  let firstPrompt = true;
+function codexJqGuard(turns) {
+  let turnCwd = turns === void 0 ? void 0 : null;
+  let firstPrompt = !turns;
   return (value) => {
     const row = object2(value);
     const payload = object2(row?.payload);
@@ -3324,8 +3346,104 @@ var antigravityTitles = (sessions) => sqliteTitles(
   desktopId
 );
 
+// src/shared/transcript.ts
+import { createHash as createHash5 } from "node:crypto";
+import { closeSync as closeSync3, lstatSync as lstatSync4, openSync as openSync3, readSync as readSync3 } from "node:fs";
+var LARGE_TRANSCRIPT = 8 * 1024 * 1024;
+var staleTranscript = new Error("Transcript changed during ingest");
+function fingerprint(file, offset) {
+  const block = Buffer.allocUnsafe(4096);
+  const hash = createHash5("sha256");
+  const fd = openSync3(file, "r");
+  try {
+    for (const start of [0, offset - block.length]) {
+      if (readSync3(fd, block, 0, block.length, start) !== block.length) return;
+      hash.update(block);
+    }
+    if (block.at(-1) === 10) return hash.digest("hex");
+  } finally {
+    closeSync3(fd);
+  }
+}
+function reconciles(data, resume) {
+  if (data.usageDetails?.status !== "complete") return false;
+  if (data.agentName !== "codex" && !data.turns && data.summary === "(untitled session)" && data.summarySource === "auto") return false;
+  let input = resume?.tokensInput ?? 0;
+  let output = resume?.tokensOutput ?? 0;
+  let cached = resume?.tokensCached ?? 0;
+  for (const event of data.usageDetails.events) {
+    input += event.tokensInput + (data.agentName === "codex" ? event.tokensCached : 0);
+    output += event.tokensOutput;
+    cached += event.tokensCached;
+  }
+  return input === data.tokensInput && output === data.tokensOutput && cached === data.tokensCached;
+}
+function discardCursor(db, id) {
+  db.prepare("DELETE FROM meta WHERE key = ?").run("jsonl:1:" + id);
+}
+function transcriptCursor(db, id, file, agent, preserveJq) {
+  const stat4 = lstatSync4(file);
+  if (!stat4.isFile() || stat4.size < LARGE_TRANSCRIPT) return;
+  const key = "jsonl:1:" + id;
+  const version = db.prepare("SELECT ingested_at FROM sessions WHERE session_id = ?");
+  const current = () => object2(version.get(id))?.ingested_at;
+  const original = current();
+  const stamp = (data, ingestedAt) => {
+    const hash = fingerprint(file, data.fileSize);
+    if (hash) return [
+      stat4.dev,
+      stat4.ino,
+      Number(preserveJq),
+      ingestedAt,
+      data.fileSize,
+      data.tokensInput,
+      data.tokensOutput,
+      data.tokensCached,
+      hash
+    ].join(":") + ":";
+  };
+  const row = db.prepare(`
+    SELECT s.session_id AS sessionId, project, agent_name AS agentName,
+      started_at AS startedAt, ended_at AS endedAt, duration_ms AS durationMs,
+      turns, tokens_input AS tokensInput, tokens_output AS tokensOutput, tokens_cached AS tokensCached,
+      summary, summary_source AS summarySource, transcript_path AS transcriptPath, last_offset AS fileSize,
+      model, meta.value AS cursor
+    FROM sessions s JOIN meta ON meta.key = ?
+    JOIN usage_event_coverage c ON c.session_id = s.session_id AND c.source = s.agent_name
+    WHERE s.session_id = ? AND s.agent_name = ? AND transcript_path = ?
+      AND c.status = 'complete' AND c.updated_at = s.ingested_at
+      AND c.reconciled_total = s.tokens_input + s.tokens_output
+        + CASE WHEN s.agent_name = 'codex' THEN 0 ELSE s.tokens_cached END
+  `).get(key, id, agent, file);
+  let resume;
+  if (row && typeof original === "number" && row.fileSize >= LARGE_TRANSCRIPT && row.fileSize <= stat4.size) {
+    const expected = stamp(row, original);
+    if (expected && (row.fileSize === stat4.size ? row.cursor === expected + stat4.mtimeMs : row.cursor.startsWith(expected))) {
+      row.tools = db.prepare("SELECT tool_name AS toolName, call_count AS callCount FROM session_tools WHERE session_id = ?").all(id);
+      row.skills = db.prepare("SELECT skill_name FROM session_skills WHERE session_id = ?").all(id).map((entry) => entry.skill_name);
+      resume = row;
+    }
+  }
+  return {
+    resume,
+    writeOptions(data, carried) {
+      const complete = reconciles(data, carried);
+      return {
+        carriedTokens: carried && carried.tokensInput + carried.tokensOutput + (agent === "codex" ? 0 : carried.tokensCached),
+        beforeWrite(ingestedAt) {
+          const latest = lstatSync4(file);
+          if (current() !== original || stat4.dev !== latest.dev || stat4.ino !== latest.ino || stat4.size !== latest.size || stat4.mtimeMs !== latest.mtimeMs) throw staleTranscript;
+          const next = complete && stamp(data, ingestedAt);
+          if (next) db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(key, next + stat4.mtimeMs);
+          else discardCursor(db, id);
+        }
+      };
+    }
+  };
+}
+
 // src/shared/collectors/journal.ts
-import { createHash as createHash5, randomUUID as randomUUID3 } from "node:crypto";
+import { createHash as createHash6, randomUUID as randomUUID3 } from "node:crypto";
 import { link as link2, mkdir as mkdir3, open as open2, readdir as readdir3, readFile as readFile8, rename as rename2, unlink as unlink3 } from "node:fs/promises";
 import path12 from "node:path";
 
@@ -3511,7 +3629,7 @@ function toSnapshot(state) {
 
 // src/shared/collectors/journal.ts
 function legacyDirectory(home, key) {
-  return path12.join(home, "collectors", createHash5("sha256").update(key).digest("hex"));
+  return path12.join(home, "collectors", createHash6("sha256").update(key).digest("hex"));
 }
 function collectorDirectory(home, key) {
   const host = hostOf(key);
@@ -3856,6 +3974,7 @@ async function replayPending(deps) {
 }
 
 // src/ingest.ts
+var transcriptUsageAgents = /* @__PURE__ */ new Set(["claude", "claude-cli", "codex"]);
 var cli = cac("ohmyc-timeline-ingest");
 cli.command("", "Ingest a single session into the timeline DB").option("--session-id <id>", "Session UUID (disk-path mode)").option("--transcript-path <path>", "Path to JSONL transcript (disk-path mode)").option("--agent-name <name>", "Agent name for disk-path mode", { default: "claude" }).option("--raw", "Read pre-parsed ParsedSessionData JSON from stdin").option("--hook <host>", "Read native cursor, grok, kimi, zcode, antigravity, or auto hook JSON from stdin").option("--replay-pending", "Replay durable collector events").option("--detect-host", "Print cursor, grok, kimi, zcode, or legacy for hook JSON on stdin").option("--stop", "Archive a large Stop transcript or print the fallback hook route").action(async (options) => {
   if (options.detectHost || options.stop) {
@@ -3911,17 +4030,18 @@ async function archiveLargeStop(input) {
     const projects = path13.join(AGENT_HOME || path13.join(os7.homedir(), ".claude"), "projects");
     if (path13.dirname(path13.dirname(file)) !== projects || path13.basename(file) !== id + ".jsonl") return false;
   }
-  const stat4 = lstatSync4(file, { throwIfNoEntry: false });
-  if (!stat4?.isFile() || stat4.size < 8 * 1024 * 1024) return false;
+  const stat4 = lstatSync5(file, { throwIfNoEntry: false });
+  if (!stat4?.isFile() || stat4.size < LARGE_TRANSCRIPT) return false;
   if (spawnSync("jq", ["-n", "empty"], { stdio: "ignore" }).status !== 0) return false;
   return runDiskMode(id, file, PLUGIN_ROOT ? "codex" : "claude", true);
 }
 function readSession(sessionId, transcriptPath, agentName, options = {}) {
   const skills = /* @__PURE__ */ new Set();
-  const needsCodexJq = options.preserveJq && codexJqGuard();
+  const needsCodexJq = options.preserveJq && codexJqGuard(options.resume?.turns);
   let requiresJq = false;
   const parsed = parseTranscript(sessionId, transcriptPath, {
     agentName,
+    resume: options.resume,
     onCodexRecord(row) {
       if (needsCodexJq) requiresJq ||= needsCodexJq(row);
       collectCodexReadSkills(row, skills);
@@ -3931,21 +4051,33 @@ function readSession(sessionId, transcriptPath, agentName, options = {}) {
   if (skills.size) target.skills = [.../* @__PURE__ */ new Set([...target.skills ?? [], ...skills])];
   return { parsed, requiresJq };
 }
-async function runDiskMode(sessionId, transcriptPath, agentName, preserveJq = false) {
-  const { parsed, requiresJq } = readSession(sessionId, transcriptPath, agentName, { preserveJq });
-  if (requiresJq) return false;
-  if (preserveJq && parsed.summarySource === "first_message" && parsed.summary.length === 140 && /[\uD800-\uDBFF]/.test(parsed.summary)) return false;
-  if (preserveJq && agentName === "claude") {
-    if (parsed.usageDetails?.status === "partial") return false;
-    parsed.startedAt = Math.floor(parsed.startedAt / 1e3) * 1e3;
-    parsed.endedAt = Math.floor(parsed.endedAt / 1e3) * 1e3;
-    parsed.durationMs = parsed.endedAt - parsed.startedAt;
-    if (!parsed.turns) parsed.summarySource = "auto";
+async function runDiskMode(sessionId, transcriptPath, agentName, preserveJq = false, retry = true) {
+  const db = openDatabase();
+  try {
+    let cursor = transcriptUsageAgents.has(agentName) ? transcriptCursor(db, sessionId, transcriptPath, agentName, preserveJq) : void 0;
+    let { parsed, requiresJq } = readSession(sessionId, transcriptPath, agentName, { preserveJq, resume: cursor?.resume });
+    if (requiresJq) return false;
+    if (preserveJq && parsed.summarySource === "first_message" && parsed.summary.length === 140 && /[\uD800-\uDBFF]/.test(parsed.summary)) return false;
+    if (preserveJq && agentName === "claude") {
+      if (parsed.usageDetails?.status === "partial") return false;
+      parsed.startedAt = Math.floor(parsed.startedAt / 1e3) * 1e3;
+      parsed.endedAt = Math.floor(parsed.endedAt / 1e3) * 1e3;
+      parsed.durationMs = parsed.endedAt - parsed.startedAt;
+      if (!parsed.turns) parsed.summarySource = "auto";
+    }
+    if (cursor?.resume && agentName !== "codex" && parsed.usageDetails?.status !== "complete") {
+      cursor = void 0;
+      parsed = readSession(sessionId, transcriptPath, agentName).parsed;
+    }
+    await archiveSession(db, parsed, cursor);
+    return true;
+  } catch (error) {
+    if (!retry || error !== staleTranscript) throw error;
+  } finally {
+    closeDatabase(db);
   }
-  await archiveSession(parsed);
-  return true;
+  return runDiskMode(sessionId, transcriptPath, agentName, preserveJq, false);
 }
-var transcriptUsageAgents = /* @__PURE__ */ new Set(["claude", "claude-cli", "codex"]);
 function applyTranscriptUsage(data) {
   const agentName = data.agentName ?? "";
   if (!transcriptUsageAgents.has(agentName)) return;
@@ -3962,17 +4094,25 @@ function applyTranscriptUsage(data) {
 async function runRawMode() {
   const data = await readJsonStdin("--raw");
   applyTranscriptUsage(data);
-  await archiveSession(data);
-}
-async function archiveSession(data) {
   const db = openDatabase();
   try {
-    if (data.agentName === "codex") await applyCodexNames(db, data);
-    if (data.agentName === "claude" || data.agentName === "claude-cli") applyClaudeTitles(db, data);
-    createWriter(db).writeSession(data);
+    await archiveSession(db, data);
   } finally {
     closeDatabase(db);
   }
+}
+async function archiveSession(db, data, cursor) {
+  if (data.agentName === "codex") await applyCodexNames(db, data);
+  let carried = cursor?.resume;
+  if (data.agentName === "claude" || data.agentName === "claude-cli") {
+    if (carried) carried = carryClaudeUsage(db, data, carried);
+    applyClaudeTitles(db, data);
+  }
+  createWriter(db).writeSession(data, cursor?.writeOptions(data, carried) ?? {
+    beforeWrite() {
+      if (transcriptUsageAgents.has(data.agentName ?? "")) discardCursor(db, data.sessionId);
+    }
+  });
 }
 function fail(message) {
   console.error(`error: ${message}`);

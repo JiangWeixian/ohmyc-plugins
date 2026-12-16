@@ -11,7 +11,7 @@ function totalSessionTokens(session) {
 }
 
 // ../../node_modules/.bun/@ohmyc+timeline@..+..+vendor+ohmyc-timeline-usage-v5-8b84a5e640bd.tgz/node_modules/@ohmyc/timeline/dist/chunk-HH4GFJS4.js
-function storeUsageDetails(db, session, details, ingestedAt) {
+function storeUsageDetails(db, session, details, ingestedAt, carriedTokens) {
   const insertUsage = db.prepare(`INSERT INTO token_usage_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(source, session_id, event_key) DO UPDATE SET
     occurred_at=excluded.occurred_at, tokens_input=excluded.tokens_input,
@@ -23,9 +23,9 @@ function storeUsageDetails(db, session, details, ingestedAt) {
     reconciled_total=excluded.reconciled_total, updated_at=excluded.updated_at`);
   const source = session.agent_name ?? "unknown";
   const total = totalSessionTokens(session);
-  const eventTotal = details.events.reduce((sum, e) => sum + e.tokensInput + e.tokensOutput + e.tokensCached, 0);
+  const eventTotal = details.events.reduce((sum, e) => sum + e.tokensInput + e.tokensOutput + e.tokensCached, carriedTokens ?? 0);
   const status = details.status === "complete" && total !== eventTotal ? "partial" : details.status;
-  if (status === "complete") {
+  if (status === "complete" && carriedTokens === undefined) {
     clearUsage.run(source, session.session_id);
   }
   for (const e of details.events) {
@@ -59,12 +59,13 @@ function createWriter(db) {
   const deleteSkills = db.prepare("DELETE FROM session_skills WHERE session_id = ?");
   const insertSkill = db.prepare("INSERT OR REPLACE INTO session_skills (session_id, skill_name) VALUES (?, ?)");
   return {
-    writeSession(data) {
+    writeSession(data, options) {
       const existingRow = checkExisting.get(data.sessionId);
       const sessionsInserted = existingRow ? 0 : 1;
       const sessionsUpdated = existingRow ? 1 : 0;
       const ingestedAt = Date.now();
       const transaction = db.transaction(() => {
+        options?.beforeWrite?.(ingestedAt);
         upsertSession.run(data.sessionId, data.project, data.agentName, data.startedAt, data.endedAt, data.durationMs, data.turns, data.tokensInput, data.tokensOutput, data.tokensCached, data.summary, data.summarySource, data.transcriptPath, data.fileSize, ingestedAt, data.model, data.tokenStatus ?? "legacy");
         if (data.usageDetails) {
           storeUsageDetails(db, {
@@ -73,7 +74,7 @@ function createWriter(db) {
             tokens_input: data.tokensInput,
             tokens_output: data.tokensOutput,
             tokens_cached: data.tokensCached
-          }, data.usageDetails, ingestedAt);
+          }, data.usageDetails, ingestedAt, options?.carriedTokens);
         }
         deleteTools.run(data.sessionId);
         for (const tool of data.tools) {

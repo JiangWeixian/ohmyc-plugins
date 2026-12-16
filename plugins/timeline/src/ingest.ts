@@ -2,7 +2,7 @@
 // Timeline plugin ingest entry - Claude Code Stop-hook hot path.
 // Replaces `ohmyc dashboard --ingest` and `--ingest-raw`.
 
-import { closeDatabase, openDatabase } from '@ohmyc/timeline'
+import { closeDatabase, openDatabase, type SqliteDatabase } from '@ohmyc/timeline'
 import { parseTranscript } from '@ohmyc/timeline/ingest'
 import { createWriter } from '@ohmyc/timeline/writer'
 import { cac } from 'cac'
@@ -12,7 +12,7 @@ import os from 'node:os'
 import path from 'node:path'
 
 import type { ParsedSessionData } from '@ohmyc/timeline/schema'
-import { applyClaudeTitles } from './agents/claude/archive'
+import { applyClaudeTitles, carryClaudeUsage } from './agents/claude/archive'
 import { codexJqGuard, collectCodexReadSkills } from './agents/codex/skill'
 import { applyCodexNames } from './agents/codex/threads'
 import { parseCursorHook } from './agents/cursor/hooks'
@@ -27,11 +27,13 @@ import { hydrateKimi, kimiTitles } from './agents/kimi/session'
 import { runAntigravityHook } from './agents/antigravity/hooks'
 import { antigravityTitles, desktopStop } from './agents/antigravity/titles'
 import { object, text } from './shared/payload'
+import { discardCursor, LARGE_TRANSCRIPT, staleTranscript, transcriptCursor } from './shared/transcript'
 import { detectHost, sessionKey } from './shared/collectors/identity'
 import { ingestEvents, replayPending } from './shared/collectors/ingest-event'
 import { applyCollectorTitles, type TitleReader } from './shared/collectors/titles'
 import type { CollectorEvent, Host } from './shared/collectors/types'
 
+const transcriptUsageAgents = new Set(['claude', 'claude-cli', 'codex'])
 const cli = cac('ohmyc-timeline-ingest')
 
 cli
@@ -110,18 +112,19 @@ async function archiveLargeStop(input: unknown) {
     if (path.dirname(path.dirname(file)) !== projects || path.basename(file) !== id + '.jsonl') return false
   }
   const stat = lstatSync(file, { throwIfNoEntry: false })
-  if (!stat?.isFile() || stat.size < 8 * 1024 * 1024) return false
+  if (!stat?.isFile() || stat.size < LARGE_TRANSCRIPT) return false
   if (spawnSync('jq', ['-n', 'empty'], { stdio: 'ignore' }).status !== 0) return false
   return runDiskMode(id, file, PLUGIN_ROOT ? 'codex' : 'claude', true)
 }
 
 function readSession(sessionId: string, transcriptPath: string, agentName: string,
-  options: { raw?: ParsedSessionData; preserveJq?: boolean } = {}) {
+  options: { raw?: ParsedSessionData; preserveJq?: boolean; resume?: ParsedSessionData } = {}) {
   const skills = new Set<string>()
-  const needsCodexJq = options.preserveJq && codexJqGuard()
+  const needsCodexJq = options.preserveJq && codexJqGuard(options.resume?.turns)
   let requiresJq = false
   const parsed = parseTranscript(sessionId, transcriptPath, {
     agentName,
+    resume: options.resume,
     onCodexRecord(row) {
       if (needsCodexJq) requiresJq ||= needsCodexJq(row)
       collectCodexReadSkills(row, skills)
@@ -132,23 +135,35 @@ function readSession(sessionId: string, transcriptPath: string, agentName: strin
   return { parsed, requiresJq }
 }
 
-async function runDiskMode(sessionId: string, transcriptPath: string, agentName: string, preserveJq = false) {
-  const { parsed, requiresJq } = readSession(sessionId, transcriptPath, agentName, { preserveJq })
-  if (requiresJq) return false
-  if (preserveJq && parsed.summarySource === 'first_message' && parsed.summary.length === 140
-    && /[\uD800-\uDBFF]/.test(parsed.summary)) return false
-  if (preserveJq && agentName === 'claude') {
-    if (parsed.usageDetails?.status === 'partial') return false
-    parsed.startedAt = Math.floor(parsed.startedAt / 1000) * 1000
-    parsed.endedAt = Math.floor(parsed.endedAt / 1000) * 1000
-    parsed.durationMs = parsed.endedAt - parsed.startedAt
-    if (!parsed.turns) parsed.summarySource = 'auto'
+async function runDiskMode(sessionId: string, transcriptPath: string, agentName: string, preserveJq = false, retry = true): Promise<boolean> {
+  const db = openDatabase()
+  try {
+    let cursor = transcriptUsageAgents.has(agentName)
+      ? transcriptCursor(db, sessionId, transcriptPath, agentName, preserveJq) : undefined
+    let { parsed, requiresJq } = readSession(sessionId, transcriptPath, agentName, { preserveJq, resume: cursor?.resume })
+    if (requiresJq) return false
+    if (preserveJq && parsed.summarySource === 'first_message' && parsed.summary.length === 140
+      && /[\uD800-\uDBFF]/.test(parsed.summary)) return false
+    if (preserveJq && agentName === 'claude') {
+      if (parsed.usageDetails?.status === 'partial') return false
+      parsed.startedAt = Math.floor(parsed.startedAt / 1000) * 1000
+      parsed.endedAt = Math.floor(parsed.endedAt / 1000) * 1000
+      parsed.durationMs = parsed.endedAt - parsed.startedAt
+      if (!parsed.turns) parsed.summarySource = 'auto'
+    }
+    if (cursor?.resume && agentName !== 'codex' && parsed.usageDetails?.status !== 'complete') {
+      cursor = undefined
+      parsed = readSession(sessionId, transcriptPath, agentName).parsed
+    }
+    await archiveSession(db, parsed, cursor)
+    return true
+  } catch (error) {
+    if (!retry || error !== staleTranscript) throw error
+  } finally {
+    closeDatabase(db)
   }
-  await archiveSession(parsed)
-  return true
+  return runDiskMode(sessionId, transcriptPath, agentName, preserveJq, false)
 }
-
-const transcriptUsageAgents = new Set(['claude', 'claude-cli', 'codex'])
 
 function applyTranscriptUsage(data: ParsedSessionData): void {
   const agentName = data.agentName ?? ''
@@ -167,18 +182,26 @@ function applyTranscriptUsage(data: ParsedSessionData): void {
 async function runRawMode(): Promise<void> {
   const data = await readJsonStdin('--raw') as ParsedSessionData
   applyTranscriptUsage(data)
-  await archiveSession(data)
-}
-
-async function archiveSession(data: ParsedSessionData): Promise<void> {
   const db = openDatabase()
   try {
-    if (data.agentName === 'codex') await applyCodexNames(db, data)
-    if (data.agentName === 'claude' || data.agentName === 'claude-cli') applyClaudeTitles(db, data)
-    createWriter(db).writeSession(data)
+    await archiveSession(db, data)
   } finally {
     closeDatabase(db)
   }
+}
+
+async function archiveSession(db: SqliteDatabase, data: ParsedSessionData, cursor?: ReturnType<typeof transcriptCursor>) {
+  if (data.agentName === 'codex') await applyCodexNames(db, data)
+  let carried = cursor?.resume
+  if (data.agentName === 'claude' || data.agentName === 'claude-cli') {
+    if (carried) carried = carryClaudeUsage(db, data, carried)
+    applyClaudeTitles(db, data)
+  }
+  createWriter(db).writeSession(data, cursor?.writeOptions(data, carried) ?? {
+    beforeWrite() {
+      if (transcriptUsageAgents.has(data.agentName ?? '')) discardCursor(db, data.sessionId)
+    },
+  })
 }
 
 function fail(message: string): never {
