@@ -217,12 +217,17 @@ function migrate(db, options) {
 import { createHash, randomUUID } from "crypto";
 import path2 from "path";
 
-// src/agents/opencode/assistant-wire.ts
-import { createConnection } from "net";
-
 // src/shared/assistant/wire.ts
 import { homedir } from "os";
 import path from "path";
+function replyPreview(value) {
+  if (typeof value !== "string")
+    return;
+  const line = value.trim().replace(/\s+/gu, " ");
+  const preview = line.match(/^.{1,180}/u)?.[0].trimEnd();
+  if (preview && !/[\uD800-\uDFFF]/u.test(preview))
+    return preview;
+}
 function assistantSocketPath(home = process.env.OHMYC_HOME) {
   return path.join(home || path.join(homedir(), ".config", "ohmyc"), "assistant-events.sock");
 }
@@ -232,6 +237,7 @@ function encodeAssistantFrame(event) {
 }
 
 // src/agents/opencode/assistant-wire.ts
+import { createConnection } from "net";
 var opencodeKey = (sessionId) => ({ agent: "opencode", sessionId });
 var maxFrameBytes = 1 << 20;
 function connectAssistantSocket(options = {}) {
@@ -370,6 +376,7 @@ function createOpenCodeAssistant(ctx, options) {
   const restore = ctx.storage.get(requestsKey).then(knownRequests, () => new Map);
   const roots = new Map;
   const turns = new Map;
+  const steps = new WeakMap;
   const renameSeq = new Map;
   const remember = (cache, key, value) => {
     cache.delete(key);
@@ -513,6 +520,31 @@ function createOpenCodeAssistant(ctx, options) {
       }
       return;
     }
+    if (type === "session.step.started" || type === "session.text.ended" || type === "session.step.ended" || type === "session.step.failed") {
+      const turn = turns.get(event.data.sessionID);
+      if (!turn || turn.finished)
+        return;
+      const seq2 = event.durable.seq;
+      const step = steps.get(turn);
+      if (seq2 <= (step?.seq ?? turn.seq))
+        return;
+      const messageID = event.data.assistantMessageID;
+      if (type === "session.step.started") {
+        steps.set(turn, { seq: seq2, messageID });
+      } else if (!messageID || step?.messageID !== messageID || step.complete) {
+        steps.set(turn, { seq: seq2 });
+      } else if (type === "session.text.ended") {
+        const text = replyPreview(event.data.text);
+        step.seq = seq2;
+        if (text)
+          step.text = step.text ? replyPreview(step.text + " " + text) : text;
+      } else if (type === "session.step.ended" && event.data.finish === "stop") {
+        steps.set(turn, { ...step, seq: seq2, complete: true });
+      } else {
+        steps.set(turn, { seq: seq2 });
+      }
+      return;
+    }
     if (type !== "session.execution.started" && type !== "session.execution.succeeded" && type !== "session.execution.failed" && type !== "session.execution.interrupted")
       return;
     const { sessionID } = event.data;
@@ -548,11 +580,14 @@ function createOpenCodeAssistant(ctx, options) {
       await store(storageKey, turn);
     } else if (previous && !previous.finished) {
       const turn = { ...previous, seq, finished: true };
+      const step = steps.get(previous);
+      const preview = type === "session.execution.succeeded" && step?.complete && step.seq < seq ? step.text : undefined;
       remember(turns, sessionID, turn);
       wire.send({
         ...base,
         type: "turnFinished",
         turnOrder: turn.order,
+        ...preview ? { replyPreview: preview } : {},
         outcome: type === "session.execution.succeeded" ? "replied" : type === "session.execution.failed" ? "failed" : "interrupted"
       });
       await store(storageKey, turn);

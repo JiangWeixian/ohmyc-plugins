@@ -1,7 +1,7 @@
 import type { Plugin } from '@opencode/plugin'
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
-import type { TurnOrder } from '../../shared/assistant/wire'
+import { replyPreview, type TurnOrder } from '../../shared/assistant/wire'
 import { connectAssistantSocket, opencodeKey, type AssistantEvent, type PendingApproval } from './assistant-wire'
 import { renamedRootTitle } from './title'
 
@@ -50,6 +50,8 @@ export function createOpenCodeAssistant(ctx: Context, options: {
   const restore = ctx.storage.get(requestsKey).then(knownRequests, () => new Map<string, KnownRequest>())
   const roots = new Map<string, Session>()
   const turns = new Map<string, Turn>()
+  // Only live executions can own text. The Turn saved to plugin storage contains no reply.
+  const steps = new WeakMap<Turn, { seq: number; messageID?: string; text?: string; complete?: boolean }>()
   const renameSeq = new Map<string, number>()
   const remember = <T>(cache: Map<string, T>, key: string, value: T) => {
     cache.delete(key)
@@ -180,6 +182,29 @@ export function createOpenCodeAssistant(ctx: Context, options: {
       }
       return
     }
+    if (type === 'session.step.started' || type === 'session.text.ended'
+      || type === 'session.step.ended' || type === 'session.step.failed') {
+      const turn = turns.get(event.data.sessionID)
+      if (!turn || turn.finished) return
+      const seq = event.durable.seq
+      const step = steps.get(turn)
+      if (seq <= (step?.seq ?? turn.seq)) return
+      const messageID = event.data.assistantMessageID
+      if (type === 'session.step.started') {
+        steps.set(turn, { seq, messageID })
+      } else if (!messageID || step?.messageID !== messageID || step.complete) {
+        steps.set(turn, { seq })
+      } else if (type === 'session.text.ended') {
+        const text = replyPreview(event.data.text)
+        step.seq = seq
+        if (text) step.text = step.text ? replyPreview(step.text + ' ' + text) : text
+      } else if (type === 'session.step.ended' && event.data.finish === 'stop') {
+        steps.set(turn, { ...step, seq, complete: true })
+      } else {
+        steps.set(turn, { seq })
+      }
+      return
+    }
     if (type !== 'session.execution.started' && type !== 'session.execution.succeeded'
       && type !== 'session.execution.failed' && type !== 'session.execution.interrupted') return
 
@@ -205,8 +230,11 @@ export function createOpenCodeAssistant(ctx: Context, options: {
       await store(storageKey, turn)
     } else if (previous && !previous.finished) {
       const turn = { ...previous, seq, finished: true }
+      const step = steps.get(previous)
+      const preview = type === 'session.execution.succeeded' && step?.complete && step.seq < seq ? step.text : undefined
       remember(turns, sessionID, turn)
       wire.send({ ...base, type: 'turnFinished', turnOrder: turn.order,
+        ...(preview ? { replyPreview: preview } : {}),
         outcome: type === 'session.execution.succeeded' ? 'replied' : type === 'session.execution.failed' ? 'failed' : 'interrupted' })
       await store(storageKey, turn)
     }

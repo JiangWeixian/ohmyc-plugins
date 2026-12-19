@@ -57,6 +57,12 @@ Install the plugin in the agent you use, then run a session normally. The plugin
 
 Set `OHMYC_HOME` before starting the agent if you want the database somewhere else.
 
+The desktop assistant can show a preview of a successful reply from Codex,
+interactive Claude Code, or OpenCode v2. Timeline sends up to 180 Unicode
+code points of final text over the local assistant socket when it can match
+the reply to the current turn. It does not save previews or load past replies.
+Antigravity reports completion without a preview.
+
 ## Installation
 
 ### Claude Code

@@ -228,7 +228,7 @@ describe('Antigravity Desktop assistant hooks from the installed manifest', () =
     await hook(B, 'PreInvocation', 'Question B')
     await hook(A, 'PreInvocation', 'Question A', { invocationNum: 1 })
     writeTranscript(transcript(B), b, response(2, time + 2))
-    await hook(B, 'Stop', 'Question B')
+    await hook(B, 'Stop', 'Question B', { last_assistant_message: 'unverified', toolResult: 'private' })
     writeTranscript(transcript(A), historical, olderResponse, a, response(21, time + 3))
     await hook(A, 'Stop', 'Question A', { fullyIdle: false })
     await hook(A, 'Stop', 'Question A', { executionNum: 1, continuationActive: true })

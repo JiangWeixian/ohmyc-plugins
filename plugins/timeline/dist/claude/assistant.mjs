@@ -10,6 +10,12 @@ import { fileURLToPath } from "node:url";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import path from "node:path";
+function replyPreview(value) {
+  if (typeof value !== "string") return;
+  const line = value.trim().replace(/\s+/gu, " ");
+  const preview = line.match(/^.{1,180}/u)?.[0].trimEnd();
+  if (preview && !/[\uD800-\uDFFF]/u.test(preview)) return preview;
+}
 function assistantSocketPath(home = process.env.OHMYC_HOME) {
   return path.join(home || path.join(homedir(), ".config", "ohmyc"), "assistant-events.sock");
 }
@@ -331,7 +337,7 @@ function write(socket, event) {
     socket.write(encodeAssistantFrame(event), (error) => resolve(!error));
   });
 }
-async function finishHook(info, outcome, occurredAtMs) {
+async function finishHook(info, outcome, occurredAtMs, preview) {
   const title = paneTitle(info.key.sessionId, info.file);
   const deadline = Date.now() + 1500;
   do {
@@ -340,6 +346,7 @@ async function finishHook(info, outcome, occurredAtMs) {
     if (order) {
       return sendAssistantEvents(endpoint, [{
         type: "turnFinished",
+        ...outcome === "replied" && preview ? { replyPreview: preview } : {},
         eventId: `claude:finish:${info.key.sessionId}:${order.turnId}`,
         key: info.key,
         turnOrder: order,
@@ -362,7 +369,7 @@ async function observeStop(info) {
     offset = chunk.offset;
     const progress = stopProgress(chunk.rows, info.key.sessionId, info.promptId, summary);
     if (progress.kind === "superseded") return;
-    if (progress.kind === "finished") return finishHook(info, "replied", progress.at);
+    if (progress.kind === "finished") return finishHook(info, "replied", progress.at, info.replyPreview);
     summary = progress.summary;
     if (!current(info)) return;
     await delay(125);
@@ -495,7 +502,14 @@ function hook(input) {
       outcome: input.hook_event_name === "Interrupt" ? "interrupted" : "failed"
     });
   } else if (input.hook_event_name === "Stop") {
-    detach({ ...info, kind: "stop", file, promptId, offset: statSync(file).size });
+    detach({
+      ...info,
+      kind: "stop",
+      file,
+      promptId,
+      offset: statSync(file).size,
+      replyPreview: replyPreview(input.last_assistant_message)
+    });
   } else if (input.hook_event_name === "PermissionRequest" && host.status === "waiting" && host.waitingFor === "permission prompt" && typeof input.tool_name === "string" && typeof host.statusUpdatedAt === "number" && Number.isSafeInteger(host.statusUpdatedAt)) {
     const transcript = transcriptAt(file);
     if (!transcript) return;
