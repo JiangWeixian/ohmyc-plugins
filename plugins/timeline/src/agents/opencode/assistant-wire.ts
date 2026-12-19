@@ -18,7 +18,7 @@ export type Locator = { kind: 'none' | 'attached' } | TmuxLocator
 
 export type AssistantEvent =
   | ({ type: 'turnStarted' } & TurnEvent)
-  | ({ type: 'turnFinished'; outcome: TurnOutcome } & TurnEvent)
+  | ({ type: 'turnFinished'; outcome: TurnOutcome; replyPreview?: string } & TurnEvent)
   | ({ type: 'metadataUpdated'; title: string } & SessionEvent)
   | ({ type: 'approvalRequested'; eventId: string; sourceId: string } & PendingApproval)
   | ({ type: 'approvalResolved'; sourceId: string; requestId: string; outcome: 'approved' | 'denied' | 'cancelled' } & SessionEvent)

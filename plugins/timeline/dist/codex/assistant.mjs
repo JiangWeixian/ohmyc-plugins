@@ -9,6 +9,12 @@ import { pathToFileURL } from "node:url";
 import { createConnection } from "node:net";
 import { homedir } from "node:os";
 import path from "node:path";
+function replyPreview(value) {
+  if (typeof value !== "string") return;
+  const line = value.trim().replace(/\s+/gu, " ");
+  const preview = line.match(/^.{1,180}/u)?.[0].trimEnd();
+  if (preview && !/[\uD800-\uDFFF]/u.test(preview)) return preview;
+}
 function assistantSocketPath(home = process.env.OHMYC_HOME) {
   return path.join(home || path.join(homedir(), ".config", "ohmyc"), "assistant-events.sock");
 }
@@ -98,12 +104,14 @@ function frames(input, now, title = "") {
   if (hook !== "PreModelRequest" && !outcome) return [];
   const order = turnOrder(payload.turn_id);
   if (!order) return [report(true)];
+  const preview = outcome === "replied" && UUID_V7.test(sessionId) && (payload.thread_id === void 0 || payload.thread_id === sessionId) ? replyPreview(payload.last_assistant_message) : void 0;
   return [report(true), {
     v: 1,
     type: outcome ? "turnFinished" : "turnStarted",
     eventId: `codex:${outcome ? hook : "start"}:${order.turnId}`,
     turnOrder: order,
     ...outcome ? { outcome } : {},
+    ...preview ? { replyPreview: preview } : {},
     ...base
   }];
 }
@@ -152,7 +160,7 @@ async function main() {
   for await (const chunk of process.stdin) input += chunk;
   const payload = object(JSON.parse(input));
   if (!payload || payload.agent_id || skipSuggestion(payload)) return;
-  const title = await threadTitle(text2(payload.session_id)) || firstLine(payload.prompt);
+  const title = await threadTitle(text2(payload.session_id)) || (payload.hook_event_name === "UserPromptSubmit" ? firstLine(payload.prompt) : "");
   const out = frames(payload, Date.now(), title);
   if (!out.length) return;
   await sendAssistantEvents(assistantSocketPath(), out, DEADLINE_MS);

@@ -115,6 +115,38 @@ describe('Codex assistant hook process', () => {
   const event = (hook: string, turn = TURN) => JSON.stringify({ ...base, hook_event_name: hook, turn_id: turn })
   const end = JSON.stringify({ ...base, hook_event_name: 'SessionEnd' })
 
+  it('sends the bounded final text on the matching Stop frame only', async () => {
+    const next = '018bcfe5-6801-7000-8000-000000000003'
+    const stop = { ...base, hook_event_name: 'Stop', turn_id: TURN,
+      last_assistant_message: '  Done\n\t' + '🚀'.repeat(176), prompt: 'private prompt',
+      reasoning: 'private reasoning', tool_result: 'private tool result' }
+    const events = await receive(tempHome(),
+      JSON.stringify({ ...stop, hook_event_name: 'PreModelRequest' }),
+      JSON.stringify(stop),
+      JSON.stringify({ ...stop, turn_id: next, last_assistant_message: ' \n ' }),
+      JSON.stringify({ ...stop, hook_event_name: 'Interrupt', turn_id: '018bcfe5-6802-7000-8000-000000000004' }))
+    expect(events.filter(frame => 'replyPreview' in frame)).toEqual([
+      expect.objectContaining({ v: 1, type: 'turnFinished', outcome: 'replied', key: { agent: 'codex', sessionId: SESSION },
+        turnOrder: turnOrder(TURN), replyPreview: 'Done ' + '🚀'.repeat(175) }),
+    ])
+    expect(JSON.stringify(events)).not.toContain('private')
+    expect(events.some(frame => 'title' in frame)).toBe(false)
+    expect(events.filter(frame => frame.type === 'turnFinished').map(frame => frame.outcome))
+      .toEqual(['replied', 'replied', 'interrupted'])
+  })
+
+  it('never guesses reply text or uses an unpaired or child response', () => {
+    const stop = { ...base, hook_event_name: 'Stop', turn_id: TURN, last_assistant_message: 'result' }
+    for (const change of [
+      { last_assistant_message: undefined, prompt: 'question' },
+      { last_assistant_message: [{ type: 'tool_result', text: 'secret' }] },
+      { last_assistant_message: 'incomplete \ud800' },
+      { agent_id: 'child' }, { turn_id: '' }, { session_id: '' }, { session_id: 'invalid' }, { thread_id: 'other' },
+    ]) {
+      expect(frames({ ...stop, ...change }, 1, 'Existing title').some(f => 'replyPreview' in f)).toBe(false)
+    }
+  })
+
   it('keeps a suggestion fork off the socket across hook processes until SessionEnd', async () => {
     const home = tempHome()
     const events = await receive(home, fork, JSON.stringify(submit), event('PreModelRequest'),

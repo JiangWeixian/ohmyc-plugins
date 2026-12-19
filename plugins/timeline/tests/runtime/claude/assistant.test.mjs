@@ -133,6 +133,56 @@ describe('Claude assistant bridge', () => {
     }
   })
 
+  it('previews only the confirmed Stop after a continuation in the built hook', async () => {
+    const root = path.resolve(import.meta.dirname, '../../..')
+    const home = mkdtempSync('/tmp/claude-preview-')
+    const sessionId = '018bcfe5-6800-7000-8000-000000000001'
+    const promptId = '018bcfe5-6800-7000-8000-000000000002'
+    const file = path.join(home, sessionId + '.jsonl')
+    const append = row => appendFileSync(file, JSON.stringify({ ...row, sessionId }) + '\n')
+    let received = ''
+    const server = createServer(socket => socket.on('data', chunk => { received += chunk }))
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject)
+        server.listen(path.join(home, 'assistant-events.sock'), resolve)
+      })
+      mkdirSync(path.join(home, 'sessions'))
+      writeFileSync(path.join(home, 'sessions', process.pid + '.json'), JSON.stringify({
+        kind: 'interactive', sessionId, pid: process.pid, startedAt: 1, name: 'Same title',
+      }))
+      const stop = (last_assistant_message, hook_event_name = 'Stop', prompt_id = promptId) =>
+        execFileSync(process.execPath, [path.join(root, 'dist/claude/assistant.mjs')], {
+          env: { HOME: home, CLAUDE_CONFIG_DIR: home, OHMYC_HOME: home },
+          input: JSON.stringify({ hook_event_name, session_id: sessionId, prompt_id,
+            transcript_path: file, last_assistant_message }),
+        })
+      append({ ...prompt, promptId })
+      stop('intermediate')
+      append(system('stop_hook_summary', { uuid: 'continued' }))
+      append({ ...prompt, promptId, isMeta: true })
+      stop(' \n 本轮\t 完成  ')
+      append(system('stop_hook_summary', { uuid: 'final' }))
+      append(system('turn_duration', { parentUuid: 'final' }))
+      await vi.waitFor(() => expect(received).toMatch(/\n$/), { timeout: 3000 })
+      expect(JSON.parse(received)).toMatchObject({
+        v: 1, type: 'turnFinished', outcome: 'replied', replyPreview: '本轮 完成',
+        key: { sessionId, agent: 'claude' }, turnOrder: { turnId: promptId, hostStartedAtMs: Date.parse(at) },
+        title: 'Same title',
+      })
+      const next = '018bcfe5-6801-7000-8000-000000000003'
+      append({ ...prompt, promptId: next })
+      stop('do not send', 'StopFailure', next)
+      await vi.waitFor(() => expect(received).toContain('"failed"'), { timeout: 3000 })
+      const frames = received.trim().split('\n').map(line => JSON.parse(line))
+      expect(frames[1].turnOrder.turnId).toBe(next)
+      expect(frames.map(frame => frame.replyPreview)).toEqual(['本轮 完成', undefined])
+    } finally {
+      server.close()
+      rmSync(home, { recursive: true, force: true })
+    }
+  })
+
   it('keeps one native turn order through continuation and only releases the final Stop', () => {
     const blocked = system('stop_hook_summary', { uuid: 'blocked' })
     const finished = system('stop_hook_summary', { uuid: 'final' })

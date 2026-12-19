@@ -4,7 +4,7 @@ import { createConnection, type Socket } from 'node:net'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { assistantSocketPath, encodeAssistantFrame, sendAssistantEvents, type TurnOutcome } from '../../shared/assistant/wire'
+import { assistantSocketPath, encodeAssistantFrame, replyPreview, sendAssistantEvents, type TurnOutcome } from '../../shared/assistant/wire'
 import { locateTmuxPane, tmuxPaneFromEnv, type TmuxPane } from '../../shared/assistant/tmux'
 import { text, type Payload } from '../../shared/payload'
 import { presence } from './registry'
@@ -23,7 +23,7 @@ type Session = {
   nameSource?: string
 }
 type Prompt = Session & { file: string; promptId: string }
-type Stop = Prompt & { kind: 'stop'; offset: number }
+type Stop = Prompt & { kind: 'stop'; offset: number; replyPreview?: string }
 type Binding = Session & { kind: 'bind'; locator: TmuxPane; file?: string }
 type Permission = Session & {
   kind: 'permission'
@@ -70,7 +70,7 @@ function write(socket: Socket, event: object): Promise<boolean> {
   })
 }
 
-async function finishHook(info: Prompt, outcome: TurnOutcome, occurredAtMs: number) {
+async function finishHook(info: Prompt, outcome: TurnOutcome, occurredAtMs: number, preview?: string) {
   const title = paneTitle(info.key.sessionId, info.file)
   const deadline = Date.now() + 1500
   do {
@@ -79,6 +79,7 @@ async function finishHook(info: Prompt, outcome: TurnOutcome, occurredAtMs: numb
     if (order) {
       return sendAssistantEvents(endpoint, [{
         type: 'turnFinished',
+        ...(outcome === 'replied' && preview ? { replyPreview: preview } : {}),
         eventId: `claude:finish:${info.key.sessionId}:${order.turnId}`,
         key: info.key, turnOrder: order, title: title(current(info) ?? info), cwd: info.cwd, outcome, occurredAtMs,
       }], 400)
@@ -97,7 +98,7 @@ async function observeStop(info: Stop) {
     offset = chunk.offset
     const progress = stopProgress(chunk.rows, info.key.sessionId, info.promptId, summary)
     if (progress.kind === 'superseded') return
-    if (progress.kind === 'finished') return finishHook(info, 'replied', progress.at)
+    if (progress.kind === 'finished') return finishHook(info, 'replied', progress.at, info.replyPreview)
     summary = progress.summary
     if (!current(info)) return
     await delay(125)
@@ -212,7 +213,8 @@ function hook(input: Payload) {
     detach({ ...info, file, promptId, kind: 'terminal', occurredAtMs: Date.now(),
       outcome: input.hook_event_name === 'Interrupt' ? 'interrupted' : 'failed' })
   } else if (input.hook_event_name === 'Stop') {
-    detach({ ...info, kind: 'stop', file, promptId, offset: statSync(file).size })
+    detach({ ...info, kind: 'stop', file, promptId, offset: statSync(file).size,
+      replyPreview: replyPreview(input.last_assistant_message) })
   } else if (input.hook_event_name === 'PermissionRequest' && host.status === 'waiting'
     && host.waitingFor === 'permission prompt' && typeof input.tool_name === 'string'
     && typeof host.statusUpdatedAt === 'number' && Number.isSafeInteger(host.statusUpdatedAt)) {

@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { assistantSocketPath, sendAssistantEvents, type TurnOrder } from '../../shared/assistant/wire'
+import { assistantSocketPath, replyPreview, sendAssistantEvents, type TurnOrder } from '../../shared/assistant/wire'
 import { object, type Payload } from '../../shared/payload'
 import { readCodexThreads } from './threads'
 
@@ -57,12 +57,15 @@ export function frames(input: unknown, now: number, title = '') {
   if (hook !== 'PreModelRequest' && !outcome) return []
   const order = turnOrder(payload.turn_id)
   if (!order) return [report(true)]
+  const preview = outcome === 'replied' && UUID_V7.test(sessionId) && (payload.thread_id === undefined || payload.thread_id === sessionId)
+    ? replyPreview(payload.last_assistant_message) : undefined
   return [report(true), {
     v: 1,
     type: outcome ? 'turnFinished' : 'turnStarted',
     eventId: `codex:${outcome ? hook : 'start'}:${order.turnId}`,
     turnOrder: order,
     ...(outcome ? { outcome } : {}),
+    ...(preview ? { replyPreview: preview } : {}),
     ...base,
   }]
 }
@@ -120,7 +123,8 @@ async function main() {
   for await (const chunk of process.stdin) input += chunk
   const payload = object(JSON.parse(input))
   if (!payload || payload.agent_id || skipSuggestion(payload)) return
-  const title = await threadTitle(text(payload.session_id)) || firstLine(payload.prompt)
+  const title = await threadTitle(text(payload.session_id))
+    || (payload.hook_event_name === 'UserPromptSubmit' ? firstLine(payload.prompt) : '')
   const out = frames(payload, Date.now(), title)
   if (!out.length) return
   await sendAssistantEvents(assistantSocketPath(), out, DEADLINE_MS)

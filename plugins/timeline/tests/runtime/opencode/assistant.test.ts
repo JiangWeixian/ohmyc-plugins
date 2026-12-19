@@ -107,6 +107,66 @@ async function fixture(socketPath?: string, saved = new Map<string, unknown>()) 
 }
 
 describe('OpenCode assistant transport and projection', () => {
+  it('pairs only live final-step text with the same root execution without saving it', async () => {
+    const f = await fixture()
+    await f.listen()
+    f.start()
+    await vi.waitFor(() => expect(f.frames).toHaveLength(1))
+    let seq = 0
+    const send = (sessionID: string, type: string, assistantMessageID = '', fields: object = {}) =>
+      f.emit('session.' + type, { sessionID, assistantMessageID, ...fields }, { durable: { seq: ++seq } })
+    const text = { ordinal: 0, text: '  final\n   answer 🚀 ' }
+    send('A', 'execution.started')
+    send('A', 'step.started', 'a')
+    send('A', 'text.ended', 'a', { text: 'intermediate' })
+    send('B', 'execution.started')
+    send('B', 'step.started', 'b')
+    send('B', 'reasoning.ended', 'b', { text: 'hidden' })
+    send('B', 'text.ended', 'b', { ordinal: 0, text: '  final' })
+    send('B', 'text.ended', 'b', { ordinal: 1, text: 'answer 🚀 ' })
+    send('B', 'step.ended', 'b', { finish: 'stop' })
+    send('B', 'execution.succeeded')
+    send('A', 'step.ended', 'a', { finish: 'tool-calls' })
+    send('A', 'step.started', 'next')
+    send('A', 'text.ended', 'a', { text: 'wrong message' })
+    send('A', 'step.ended', 'next', { finish: 'stop' })
+    send('A', 'execution.succeeded')
+    send('B', 'execution.started')
+    send('B', 'execution.succeeded')
+    send('C', 'execution.started')
+    send('C', 'step.started', 'c')
+    send('C', 'text.ended', 'c', text)
+    send('C', 'step.ended', 'c', { finish: 'stop' })
+    send('C', 'execution.interrupted')
+    send('D', 'execution.started')
+    send('D', 'step.started', 'd')
+    send('D', 'text.ended', 'd', text)
+    send('D', 'step.ended', 'd', { finish: 'length' })
+    send('D', 'execution.succeeded')
+    await vi.waitFor(() => expect(f.frames.filter(frame => frame.type === 'turnFinished')).toHaveLength(5))
+    expect(f.frames.filter(frame => 'replyPreview' in frame)).toEqual([
+      expect.objectContaining({ type: 'turnFinished', outcome: 'replied',
+        key: { agent: 'opencode', sessionId: 'B' }, replyPreview: 'final answer 🚀' }),
+    ])
+    expect(JSON.stringify([...f.saved.values()])).not.toMatch(/final|hidden|intermediate|wrong message/)
+  })
+
+  it('does not recover a preview from partial events after a restart', async () => {
+    const f = await fixture()
+    await f.listen()
+    f.start()
+    await vi.waitFor(() => expect(f.frames).toHaveLength(1))
+    const turn = { order: { hostStartedAtMs: 1, turnId: 'prior' }, seq: 1, finished: false }
+    f.saved.set('assistant.turn.A', turn)
+    const data = { sessionID: 'A', assistantMessageID: 'm' }
+    f.emit('session.step.started', data, { durable: { seq: 2 } })
+    f.emit('session.text.ended', { ...data, text: 'old' }, { durable: { seq: 3 } })
+    f.emit('session.step.ended', { ...data, finish: 'stop' }, { durable: { seq: 4 } })
+    f.emit('session.execution.succeeded', { sessionID: 'A' }, { durable: { seq: 5 } })
+    await vi.waitFor(() => expect(f.frames[1]).toMatchObject({ type: 'turnFinished', outcome: 'replied' }))
+    expect(f.frames[1]).not.toHaveProperty('replyPreview')
+  })
+
   it('updates only the renamed background root without replaying a turn', async () => {
     const f = await fixture()
     await f.listen()
