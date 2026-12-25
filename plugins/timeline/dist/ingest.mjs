@@ -3227,11 +3227,28 @@ async function saveState(file, state) {
     await unlink2(temporary).catch(() => void 0);
   }
 }
+function isSideQuestion(id, root) {
+  const { DatabaseSync } = process.getBuiltinModule("node:sqlite");
+  const db = new DatabaseSync(path11.join(os6.homedir(), ".gemini", "antigravity", "conversation_summaries.db"), { readOnly: true });
+  try {
+    const parent = db.prepare("SELECT parent_id FROM conversation_parents WHERE conversation_id = ?");
+    for (let depth = 0; depth < 15; depth++) {
+      const next = parent.get(id)?.parent_id;
+      if (typeof next !== "string" || !UUID.test(next)) return false;
+      if (next === root) return true;
+      id = next;
+    }
+    return false;
+  } finally {
+    db.close();
+  }
+}
 async function reportAntigravityTurn(input, home, observedAt) {
   const hook = object2(input);
   if (!hook || typeof hook.conversationId !== "string" || typeof hook.rootConversationId !== "string") return;
   const sessionId = hook.conversationId.toLowerCase();
-  if (!UUID.test(sessionId) || hook.rootConversationId.toLowerCase() !== sessionId) return;
+  const root = hook.rootConversationId.toLowerCase();
+  if (!UUID.test(sessionId) || !UUID.test(root)) return;
   const starting = hook.hookEventName === "PreInvocation" && hook.invocationNum === 0;
   const outcome = hook.hookEventName === "Stop" ? stopOutcome(hook) : void 0;
   if (!starting && !outcome) return;
@@ -3251,6 +3268,7 @@ async function reportAntigravityTurn(input, home, observedAt) {
   if (transcript !== desktopTranscript) return;
   const socket = assistantSocketPath(home);
   if (!(await lstat(socket).catch(() => void 0))?.isSocket() || await hasOtherStop(hook)) return;
+  if (sessionId !== root && !isSideQuestion(sessionId, root)) return;
   const file = path11.join(home, "assistant-antigravity", sessionId + ".json");
   await withSessionLock(home, `assistant:antigravity:${sessionId}`, async () => {
     const previous = await loadState(file);
@@ -3261,7 +3279,7 @@ async function reportAntigravityTurn(input, home, observedAt) {
       latest = await latestPrompt(transcript).catch(() => void 0);
     }
     if (!latest || latest.prompt !== prompt) return;
-    const turnOrder = latest.order;
+    const turnOrder = sessionId === root ? latest.order : { ...latest.order, turnId: `btw:${sessionId}:${latest.order.turnId}` };
     const { hostStartedAtMs, turnId: turnId3 } = turnOrder;
     const sameTurn = previous?.hostStartedAtMs === hostStartedAtMs && previous.turnId === turnId3;
     if (starting) {
@@ -3273,7 +3291,7 @@ async function reportAntigravityTurn(input, home, observedAt) {
     await sendAssistantEvents(socket, [{
       type,
       eventId: `antigravity:${type}:${sessionId}:${hostStartedAtMs}:${turnId3}`,
-      key: { agent: "antigravity", sessionId },
+      key: { agent: "antigravity", sessionId: root },
       turnOrder,
       occurredAtMs: starting ? hostStartedAtMs : observedAt,
       ...outcome ? { outcome } : {}

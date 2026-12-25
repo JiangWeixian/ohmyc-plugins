@@ -19,7 +19,7 @@ describe('Claude assistant bridge', () => {
     const plugin = JSON.parse(readFileSync(new URL('../../../.claude-plugin/plugin.json', import.meta.url)))
     expect(plugin.hooks).toBe('./hooks/claude/hooks.json')
     const extra = JSON.parse(readFileSync(new URL('../../../' + plugin.hooks, import.meta.url))).hooks
-    expect(Object.keys(extra)).toEqual(['SessionStart', 'Stop', 'StopFailure', 'Interrupt', 'PermissionRequest'])
+    expect(Object.keys(extra)).toEqual(['SessionStart', 'UserPromptSubmit', 'Stop', 'StopFailure', 'Interrupt', 'PermissionRequest'])
     const shared = JSON.parse(readFileSync(new URL('../../../hooks/hooks.json', import.meta.url))).hooks
     expect(shared.Stop[0].hooks[0].command).toContain('shared/ingest-stop.sh')
     expect(shared.PermissionRequest).toBeUndefined()
@@ -177,6 +177,21 @@ describe('Claude assistant bridge', () => {
       const frames = received.trim().split('\n').map(line => JSON.parse(line))
       expect(frames[1].turnOrder.turnId).toBe(next)
       expect(frames.map(frame => frame.replyPreview)).toEqual(['本轮 完成', undefined])
+
+      const third = '018bcfe5-6802-7000-8000-000000000004'
+      execFileSync(process.execPath, [path.join(root, 'dist/claude/assistant.mjs')], {
+        env: { HOME: home, CLAUDE_CONFIG_DIR: home, OHMYC_HOME: home },
+        input: JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: sessionId,
+          prompt_id: third, prompt: 'private follow-up', transcript_path: file }),
+      })
+      const timestamp = new Date(Date.parse(at) + 5000).toISOString()
+      append({ ...prompt, promptId: third, timestamp })
+      await vi.waitFor(() => expect(received).toContain('"promptSubmitted"'), { timeout: 3000 })
+      expect(JSON.parse(received.trim().split('\n')[2])).toMatchObject({
+        v: 1, type: 'promptSubmitted', key: { sessionId, agent: 'claude' },
+        turnOrder: { turnId: third, hostStartedAtMs: Date.parse(timestamp) },
+      })
+      expect(received).not.toContain('private follow-up')
     } finally {
       server.close()
       rmSync(home, { recursive: true, force: true })
