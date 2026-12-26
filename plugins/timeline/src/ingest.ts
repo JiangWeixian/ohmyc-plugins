@@ -276,7 +276,8 @@ async function withCollectorWriter(
         const read = sync || !source || fallback ? titleReaders[data.agentName] : undefined
         applyCollectorTitles(db, data, read, sync, fallback)
       }
-      return writer.writeSession(data)
+      // The collector reduces events under a session lock. File size does not order its snapshots.
+      return writer.writeSession(data, { mode: 'snapshot' })
     })
   } finally {
     if (db) closeDatabase(db)

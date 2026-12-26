@@ -400,7 +400,7 @@ function createWriter(db) {
       let sessionsUpdated = 0;
       const transaction = db.transaction(() => {
         const previous = checkExisting.get(data.sessionId);
-        if (previous?.transcript_path === data.transcriptPath && previous.last_offset > data.fileSize) {
+        if (options?.mode !== "snapshot" && previous?.transcript_path === data.transcriptPath && previous.last_offset > data.fileSize) {
           return;
         }
         sessionsInserted = previous ? 0 : 1;
@@ -4219,7 +4219,7 @@ async function withCollectorWriter(action, source, refresh = false, hookTitle) {
         const read = sync || !source || fallback ? titleReaders[data.agentName] : void 0;
         applyCollectorTitles(db, data, read, sync, fallback);
       }
-      return writer.writeSession(data);
+      return writer.writeSession(data, { mode: "snapshot" });
     });
   } finally {
     if (db) closeDatabase(db);

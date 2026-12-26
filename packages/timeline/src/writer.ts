@@ -34,6 +34,8 @@ export interface SqliteStatement {
 }
 
 export interface WriteOptions {
+  /** Snapshots may shrink. By default a shorter parse of the same file is stale. */
+  mode?: 'append-only' | 'snapshot'
   /** Previously reconciled usage retained when appending events. */
   carriedTokens?: number
   /** Cursor validation and updates run in the same transaction as the session. */
@@ -86,7 +88,8 @@ export function createWriter(db: SqliteDatabase): Writer {
         // The read and all dependent writes share the transaction. A delayed
         // parse of an append-only transcript must never replace a longer one.
         const previous = checkExisting.get(data.sessionId) as { transcript_path: string; last_offset: number } | undefined
-        if (previous?.transcript_path === data.transcriptPath && previous.last_offset > data.fileSize) {
+        if (options?.mode !== 'snapshot'
+          && previous?.transcript_path === data.transcriptPath && previous.last_offset > data.fileSize) {
           return
         }
         sessionsInserted = previous ? 0 : 1
