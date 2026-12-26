@@ -10,7 +10,7 @@
       "name": "timeline",
       "source": "./plugins/timeline",
       "description": "Collect local coding sessions for OhMyC Timeline",
-      "version": "2.2.2",
+      "version": "2.2.3",
       "author": {
         "name": "JiangWeixian"
       },
