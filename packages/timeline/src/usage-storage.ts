@@ -46,6 +46,12 @@ export function backfillUsageDetails(db: SqliteDatabase, sessionId: string, deta
     if (!session) {
       throw new Error('Session no longer exists')
     }
+    // A missing archive on a later backfill says nothing about previously recovered events.
+    if (details.status === 'unavailable' && db.prepare(
+      'SELECT 1 FROM usage_event_coverage WHERE source=? AND session_id=?',
+    ).get(session.agent_name ?? 'unknown', sessionId)) {
+      return
+    }
     storeUsageDetails(db, session, details, Date.now())
   })()
 }

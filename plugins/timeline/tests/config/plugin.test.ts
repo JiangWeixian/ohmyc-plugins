@@ -44,6 +44,10 @@ describe('npm package contents', () => {
       'hooks',
     ]))
     expect(packageJson.files).not.toContain('.agents')
+    for (const entry of ['maintenance.mjs', 'usage-ledger.mjs', 'ingest.mjs', 'index.js']) {
+      const bundle = readFileSync(path.resolve(import.meta.dirname, '../../dist', entry), 'utf8')
+      expect(bundle).not.toMatch(/(?:from |require\()['"]@ohmyc\/timeline/)
+    }
   })
 })
 

@@ -3,17 +3,19 @@
 ## Project Structure & Module Organization
 
 This repository publishes the OhMyC Timeline plugin for multiple agent hosts.
+The private `packages/timeline` workspace owns storage, parsing, backfill and
+usage accounting. Plugin source paths below are relative to `plugins/timeline/`.
 Core Node hook ingestion lives in `src/ingest.ts` and builds to
 `dist/ingest.mjs`. The OpenCode runtime entry is `opencode.ts` and builds to
 `dist/index.js`. Codex metadata is in `.codex-plugin/plugin.json`, the repo
-marketplace is `.agents/plugins/marketplace.json`, and Claude metadata is under
+marketplace is at the root under `.agents/plugins/marketplace.json`, and Claude metadata is under
 `.claude-plugin/`. Hook scripts live in `hooks/`, image assets in `assets/`, and
 tests in `tests/` with fixtures in `tests/fixtures/`.
 
 ## Build, Test, and Development Commands
 
 - `bun install --frozen-lockfile`: install dependencies exactly from `bun.lock`.
-- `bun run build`: builds both runtime outputs in `dist/`.
+- `bun run build`: checks the storage workspace and builds all plugin bundles in `dist/`.
 - `bun run test`: runs the Vitest suite in Node.
 - `bun run test:coverage`: runs Vitest with V8 coverage; this is what CI uses.
 - `npm pack --dry-run --json`: verify package contents before publishing.
