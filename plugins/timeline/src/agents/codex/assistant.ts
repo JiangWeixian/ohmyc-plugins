@@ -49,13 +49,17 @@ export function frames(input: unknown, now: number, title = '') {
   })
   if (hook === 'SessionStart') return [report(true)]
   if (hook === 'SessionEnd') return [report(false)]
-  // A submitted prompt can still be blocked by another hook, so it only
-  // keeps the session listed. The first model request is what proves the
-  // turn is running; later requests in the same turn repeat the same event.
-  if (hook === 'UserPromptSubmit') return [report(true)]
+  const order = turnOrder(payload.turn_id)
+  // Another hook can still block the prompt. Only PreModelRequest starts work.
+  if (hook === 'UserPromptSubmit') {
+    if (!order || !UUID_V7.test(sessionId) || !text(payload.prompt)
+      || (payload.thread_id !== undefined && payload.thread_id !== sessionId)) return [report(true)]
+    return [report(true), {
+      v: 1, type: 'promptSubmitted', key: base.key, turnOrder: order, eventId: `codex:submit:${order.turnId}`,
+    }]
+  }
   const outcome = FINISHED.get(hook)
   if (hook !== 'PreModelRequest' && !outcome) return []
-  const order = turnOrder(payload.turn_id)
   if (!order) return [report(true)]
   const preview = outcome === 'replied' && UUID_V7.test(sessionId) && (payload.thread_id === undefined || payload.thread_id === sessionId)
     ? replyPreview(payload.last_assistant_message) : undefined

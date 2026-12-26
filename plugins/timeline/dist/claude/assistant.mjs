@@ -337,27 +337,30 @@ function write(socket, event) {
     socket.write(encodeAssistantFrame(event), (error) => resolve(!error));
   });
 }
-async function finishHook(info, outcome, occurredAtMs, preview) {
-  const title = paneTitle(info.key.sessionId, info.file);
+async function waitForPrompt(info) {
   const deadline = Date.now() + 1500;
   do {
     const rows = transcriptAt(info.file)?.rows ?? [];
     const order = promptTurn(rows, info.key.sessionId, info.promptId);
-    if (order) {
-      return sendAssistantEvents(endpoint, [{
-        type: "turnFinished",
-        ...outcome === "replied" && preview ? { replyPreview: preview } : {},
-        eventId: `claude:finish:${info.key.sessionId}:${order.turnId}`,
-        key: info.key,
-        turnOrder: order,
-        title: title(current(info) ?? info),
-        cwd: info.cwd,
-        outcome,
-        occurredAtMs
-      }], 400);
-    }
+    if (order) return order;
     await delay(125);
   } while (Date.now() < deadline);
+}
+async function finishHook(info, outcome, occurredAtMs, preview) {
+  const title = paneTitle(info.key.sessionId, info.file);
+  const order = await waitForPrompt(info);
+  if (!order) return;
+  return sendAssistantEvents(endpoint, [{
+    type: "turnFinished",
+    ...outcome === "replied" && preview ? { replyPreview: preview } : {},
+    eventId: `claude:finish:${info.key.sessionId}:${order.turnId}`,
+    key: info.key,
+    turnOrder: order,
+    title: title(current(info) ?? info),
+    cwd: info.cwd,
+    outcome,
+    occurredAtMs
+  }], 400);
 }
 async function observeStop(info) {
   let offset = info.offset;
@@ -492,7 +495,9 @@ function hook(input) {
   if (!file) return;
   const promptId = input.prompt_id;
   if (typeof promptId !== "string" || !uuid.test(promptId)) return;
-  if (input.hook_event_name === "StopFailure" || input.hook_event_name === "Interrupt") {
+  if (input.hook_event_name === "UserPromptSubmit") {
+    if (text(input.prompt)) detach({ ...info, file, promptId, kind: "submit" });
+  } else if (input.hook_event_name === "StopFailure" || input.hook_event_name === "Interrupt") {
     detach({
       ...info,
       file,
@@ -527,6 +532,15 @@ function hook(input) {
 }
 async function observe(payload) {
   switch (payload.kind) {
+    case "submit": {
+      const turnOrder = await waitForPrompt(payload);
+      if (!turnOrder) return;
+      return sendAssistantEvents(endpoint, [{
+        type: "promptSubmitted",
+        key: payload.key,
+        turnOrder
+      }], 400);
+    }
     case "stop":
       return observeStop(payload);
     case "terminal":

@@ -259,6 +259,61 @@ describe('Antigravity Desktop assistant hooks from the installed manifest', () =
     }
   })
 
+  it('pairs a verified side question independently and reports it on its parent row', async () => {
+    const time = Date.now() - 1000
+    const main = user(1, time, 'Main')
+    const side = user(1, time, 'Side')
+    writeTranscript(transcript(A), main)
+    writeTranscript(transcript(B), side)
+    const host = summaries()
+    try {
+      host.prepare('INSERT INTO conversation_summaries (conversation_id, title) VALUES (?, ?)').run(A, 'Main')
+      host.prepare('INSERT INTO conversation_parents VALUES (?, ?)').run(B, A)
+    } finally {
+      host.close()
+    }
+    await listen()
+    const fields = { rootConversationId: A.toUpperCase() }
+    await hook(A, 'PreInvocation', 'Main')
+    await hook(B, 'PreInvocation', 'Side', fields)
+    writeTranscript(transcript(B), side, response(2, time + 1))
+    await hook(B, 'Stop', 'Side', { ...fields, fullyIdle: false })
+    await hook(B, 'Stop', 'Side', fields)
+    await hook(B, 'Stop', 'Side', fields)
+    writeTranscript(transcript(A), main, response(2, time + 2))
+    await hook(A, 'Stop', 'Main')
+    const root = { key: { sessionId: A }, turnOrder: { turnId: 'step:0000000000000001' } }
+    const btw = { key: { sessionId: A }, turnOrder: { turnId: `btw:${B}:step:0000000000000001` } }
+    expect(received).toMatchObject([
+      { ...root, type: 'turnStarted' },
+      { ...btw, type: 'turnStarted' },
+      { ...btw, type: 'turnFinished', outcome: 'replied' },
+      { ...root, type: 'turnFinished', outcome: 'replied' },
+    ])
+  })
+
+  it('rejects an unlinked subagent and keeps a verified side cancellation distinct from a reply', async () => {
+    const time = Date.now() - 1000
+    const fields = { rootConversationId: A }
+    writeTranscript(transcript(B), user(1, time, 'Side'))
+    const host = summaries()
+    try {
+      host.prepare('INSERT INTO conversation_summaries VALUES (?, ?, ?, 1)').run(B, 'Agent', A)
+      await listen()
+      await hook(B, 'PreInvocation', 'Side', fields)
+      expect(received).toEqual([])
+      host.prepare('INSERT INTO conversation_parents VALUES (?, ?)').run(B, A)
+      await hook(B, 'PreInvocation', 'Side', fields)
+      await hook(B, 'Stop', 'Side', { ...fields, terminationReason: 'USER_CANCELED' })
+      expect(received).toMatchObject([
+        { key: { sessionId: A }, type: 'turnStarted' },
+        { key: { sessionId: A }, type: 'turnFinished', outcome: 'interrupted' },
+      ])
+    } finally {
+      host.close()
+    }
+  })
+
   it('keeps failures and interruptions paired and drops unmatched, stale and foreign hooks', async () => {
     const time = Date.now() - 1000
     const a = user(1, time, 'Native prompt')
