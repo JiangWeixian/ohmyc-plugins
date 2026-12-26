@@ -2,6 +2,8 @@ import { defineConfig } from 'tsup'
 
 export default defineConfig({
   entry: {
+    maintenance: 'src/manage.ts',
+    'usage-ledger': 'src/usage-ledger.mjs',
     ingest: 'src/ingest.ts',
     'claude/assistant': 'src/agents/claude/assistant.ts',
     'codex/assistant': 'src/agents/codex/assistant.ts',

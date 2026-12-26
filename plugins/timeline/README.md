@@ -288,6 +288,38 @@ See the [Antigravity plugin docs](https://antigravity.google/docs/plugins) and
 | `GROK_HOME` | environment variable | `~/.grok` | `/tmp/.grok` | Grok session root used for session enrichment. |
 | `KIMI_CODE_HOME` | environment variable | `~/.kimi-code` | `/tmp/kimi-code` | Kimi session root used for session enrichment. |
 
+## Timeline maintenance
+
+Use Node 22.13+ in the installed plugin directory (`plugins/timeline` in
+a checkout). These bundles run independently of the desktop repository.
+They are new since 2.2.3. Keep the previous CLI until you have the bundles.
+
+- `node dist/maintenance.mjs sync` imports existing Claude Code history and
+  rescans growing files. Unchanged sessions retain their original write time.
+  Marketplace installation alone does not perform this import.
+- `node dist/maintenance.mjs doctor` checks the registration, plugin runtime,
+  jq, SQLite integrity, session count and last sync. Opening the store can
+  initialize or migrate it. A failed check, including missing jq, exits with code 1.
+- `node dist/maintenance.mjs uninstall` removes only the old `ohmyc-timeline`
+  registration, preserving the database and marketplace installations.
+  Run it (or the old `ohmyc dashboard --uninstall`) before switching to
+  `timeline@ohmyc`. Remove the old npm CLI after verifying the new setup.
+- `node dist/maintenance.mjs install` is for legacy local installs only. It
+  registers this directory and syncs only if no prior sync is recorded.
+  Keep the directory in place. Manage marketplace installs through the host instead.
+
+Use the same absolute `OHMYC_HOME` as the app. The default database is
+`~/.config/ohmyc/timeline.db`. Registration and history use `AGENT_HOME`,
+then `CLAUDE_CONFIG_DIR`, then `~/.claude`.
+
+Run `node dist/usage-ledger.mjs status <timeline.db>` to inspect event
+coverage. Use `backfill <timeline.db> [opencode.db]` to recover timestamped
+usage for known sessions. This creates and verifies a SQLite backup with
+Python 3 before migration. If a source is unavailable, the previous coverage
+for that session is preserved. The `events` and `session` actions retain the
+legacy mode preference. Current readers use event timestamps with a
+session fallback regardless of that preference.
+
 ## Recover Pending Events
 
 Hooks durably queue an event before attempting the Timeline database write. If

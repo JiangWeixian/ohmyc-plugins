@@ -3,7 +3,8 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
-import { TimelinePlugin } from '../../dist/index.js'
+// Exercise the installable Bun bundle, using the source entry for its type.
+const { TimelinePlugin }: typeof import('../../opencode') = await import(new URL('../../dist/index.js', import.meta.url).href)
 
 const db = new Database(path.join(process.env.OHMYC_HOME!, 'timeline.db'))
 if (process.argv[2] === 'init') {
@@ -33,10 +34,10 @@ const hooks = await TimelinePlugin({ directory: '/tmp/upgrade', client: {} } as 
 console.log(JSON.stringify({
   elapsed: Date.now() - started,
   hooks: Object.keys(hooks).filter(key => key === 'event'),
-  version: db.query("SELECT value FROM meta WHERE key = 'schema_version'").get()?.value,
-  legacy: db.query('SELECT * FROM sessions').get()?.token_status,
-  tools: db.query('SELECT count(*) AS n FROM session_tools').get()?.n,
-  skills: db.query('SELECT count(*) AS n FROM session_skills').get()?.n,
+  version: db.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'schema_version'").get()?.value,
+  legacy: db.query<{ token_status: string }, []>('SELECT * FROM sessions').get()?.token_status,
+  tools: db.query<{ n: number }, []>('SELECT count(*) AS n FROM session_tools').get()?.n,
+  skills: db.query<{ n: number }, []>('SELECT count(*) AS n FROM session_skills').get()?.n,
 }))
 db.close()
 

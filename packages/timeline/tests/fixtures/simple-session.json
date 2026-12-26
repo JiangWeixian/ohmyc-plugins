@@ -1,0 +1,81 @@
+[
+  {
+    "type": "permission-mode",
+    "permissionMode": "default",
+    "sessionId": "test-session-001"
+  },
+  {
+    "type": "user",
+    "timestamp": "2026-04-30T10:00:00.000Z",
+    "sessionId": "test-session-001",
+    "message": {
+      "role": "user",
+      "content": "Hello, how do I add a timeline?"
+    },
+    "cwd": "/home/user/project-a"
+  },
+  {
+    "type": "assistant",
+    "timestamp": "2026-04-30T10:00:05.000Z",
+    "sessionId": "test-session-001",
+    "message": {
+      "role": "assistant",
+      "model": "claude-sonnet-4",
+      "content": [
+        {
+          "type": "text",
+          "text": "You can add a timeline by..."
+        }
+      ],
+      "usage": {
+        "input_tokens": 10,
+        "output_tokens": 25,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 50
+      },
+      "stop_reason": "end_turn"
+    },
+    "cwd": "/home/user/project-a"
+  },
+  {
+    "type": "user",
+    "timestamp": "2026-04-30T10:01:00.000Z",
+    "sessionId": "test-session-001",
+    "message": {
+      "role": "user",
+      "content": "Thanks, that works."
+    },
+    "cwd": "/home/user/project-a"
+  },
+  {
+    "type": "assistant",
+    "timestamp": "2026-04-30T10:01:05.000Z",
+    "sessionId": "test-session-001",
+    "message": {
+      "role": "assistant",
+      "model": "claude-sonnet-4",
+      "content": [
+        {
+          "type": "text",
+          "text": "Great! Let me know if you need more help."
+        }
+      ],
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 12,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 30
+      },
+      "stop_reason": "end_turn"
+    },
+    "cwd": "/home/user/project-a"
+  },
+  {
+    "type": "system",
+    "subtype": "away_summary",
+    "timestamp": "2026-04-30T10:02:00.000Z",
+    "sessionId": "test-session-001",
+    "content": "Helped user set up timeline feature in their project. Next: review the wireframe. (disable recaps in /config)",
+    "cwd": "/home/user/project-a"
+  }
+]

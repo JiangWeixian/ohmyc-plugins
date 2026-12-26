@@ -39,7 +39,6 @@ describe('dist/ingest.mjs (node entry)', () => {
     home = { HOME: tmpDir, CODEX_HOME: path.join(tmpDir, 'codex'), OHMYC_HOME: dbDir }
     mkdirSync(dbDir, { recursive: true })
     transcriptPath = path.join(tmpDir, 'session-aaa.jsonl')
-    writeFileSync(transcriptPath, `${MINIMAL_TRANSCRIPT}\n`)
   })
 
   afterEach(() => {
@@ -77,6 +76,7 @@ describe('dist/ingest.mjs (node entry)', () => {
   }
 
   it('ingests from disk via --session-id + --transcript-path', () => {
+    writeFileSync(transcriptPath, `${MINIMAL_TRANSCRIPT}\n`)
     const result = run(['--session-id', 'session-aaa', '--transcript-path', transcriptPath])
 
     expect(result.status).toBe(0)
@@ -118,7 +118,7 @@ describe('dist/ingest.mjs (node entry)', () => {
     expect(result.status, result.stderr).toBe(0)
     const skills = readDb(db => db.prepare(
       'SELECT skill_name FROM session_skills WHERE session_id = ? ORDER BY skill_name',
-    ).all(sessionId)).map(row => row.skill_name)
+    ).all(sessionId) as { skill_name: string }[]).map(row => row.skill_name)
     expect(skills).toEqual(raw ? ['attached-skill', 'read-skill'] : ['read-skill'])
   })
 
@@ -274,6 +274,7 @@ describe('dist/ingest.mjs (node entry)', () => {
   })
 
   it('ingests pre-parsed JSON from stdin via --raw', () => {
+    writeFileSync(transcriptPath, `${MINIMAL_TRANSCRIPT}\n`)
     const parsed = {
       sessionId: 'session-bbb',
       project: 'demo',
@@ -401,6 +402,7 @@ describe('dist/ingest.mjs (node entry)', () => {
   })
 
   it('records Antigravity usage at the native step time across repeated Stop hooks', () => {
+    const transcriptPath = path.join(tmpDir, 'antigravity.log')
     const started = '2026-11-29T15:59:00Z'
     const responded = '2026-11-29T16:01:00Z'
     const prompt = {
@@ -417,9 +419,11 @@ describe('dist/ingest.mjs (node entry)', () => {
       step_index: 2, created_at: '2026-11-29T16:02:00Z',
       input_tokens: 2, output_tokens: 11, cache_read_tokens: 5,
     }
-    const writeTranscript = (...rows: object[]) => writeFileSync(
-      transcriptPath, rows.map(row => JSON.stringify(row)).join('\n') + '\n',
-    )
+    const writeTranscript = (...rows: object[]) => {
+      const content = rows.map(row => JSON.stringify(row)).join('\n') + '\n'
+      writeFileSync(transcriptPath, content)
+      return Buffer.byteLength(content)
+    }
     const ingest = () => {
       const result = run(['--hook', 'antigravity'], JSON.stringify({
         hookEventName: 'Stop', conversationId: 'agy-test', transcriptPath,
@@ -433,7 +437,7 @@ describe('dist/ingest.mjs (node entry)', () => {
     }))
     writeTranscript(prompt, planner)
     ingest()
-    writeTranscript(prompt, planner, checkpoint, { ...planner, status: 'ERROR', step_index: 3 })
+    const completeSize = writeTranscript(prompt, planner, checkpoint, { ...planner, status: 'ERROR', step_index: 3 })
     ingest()
     ingest()
     expect(stats()).toEqual({
@@ -451,10 +455,12 @@ describe('dist/ingest.mjs (node entry)', () => {
         },
       ],
     })
-    writeTranscript(prompt, planner, checkpoint, { ...planner, step_index: 3, input_tokens: -1 })
+    const partialSize = writeTranscript(prompt, planner, checkpoint, { ...planner, step_index: 3, input_tokens: -1 })
+    expect(partialSize).toBeLessThan(completeSize)
     ingest()
     expect(stats()).toMatchObject({ session: { token_status: 'partial', tokens_input: 14 } })
     expect(stats().events).toHaveLength(2)
+    expect(readDb(db => db.prepare('SELECT last_offset FROM sessions').get())).toEqual({ last_offset: partialSize })
   })
 
   it('replays pending collector events', () => {

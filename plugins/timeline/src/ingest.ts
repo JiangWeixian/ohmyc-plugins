@@ -122,17 +122,19 @@ function readSession(sessionId: string, transcriptPath: string, agentName: strin
   const skills = new Set<string>()
   const needsCodexJq = options.preserveJq && codexJqGuard(options.resume?.turns)
   let requiresJq = false
+  let hasTurnUsage = false
   const parsed = parseTranscript(sessionId, transcriptPath, {
     agentName,
     resume: options.resume,
     onCodexRecord(row) {
+      if (object(row)?.type === 'turn.completed') hasTurnUsage = true
       if (needsCodexJq) requiresJq ||= needsCodexJq(row)
       collectCodexReadSkills(row, skills)
     },
   })
   const target = options.raw ?? parsed
   if (skills.size) target.skills = [...new Set([...(target.skills ?? []), ...skills])]
-  return { parsed, requiresJq }
+  return { parsed, requiresJq, hasTurnUsage }
 }
 
 async function runDiskMode(sessionId: string, transcriptPath: string, agentName: string, preserveJq = false, retry = true): Promise<boolean> {
@@ -140,7 +142,14 @@ async function runDiskMode(sessionId: string, transcriptPath: string, agentName:
   try {
     let cursor = transcriptUsageAgents.has(agentName)
       ? transcriptCursor(db, sessionId, transcriptPath, agentName, preserveJq) : undefined
-    let { parsed, requiresJq } = readSession(sessionId, transcriptPath, agentName, { preserveJq, resume: cursor?.resume })
+    let session = readSession(sessionId, transcriptPath, agentName, { preserveJq, resume: cursor?.resume })
+    // A cursor holds totals, but cannot distinguish SDK turns from cumulative
+    // native counts. Mixed streams need the full prefix to select one source.
+    if (cursor && session.hasTurnUsage) {
+      if (cursor.resume) session = readSession(sessionId, transcriptPath, agentName, { preserveJq })
+      cursor = undefined
+    }
+    let { parsed, requiresJq } = session
     if (requiresJq) return false
     if (preserveJq && parsed.summarySource === 'first_message' && parsed.summary.length === 140
       && /[\uD800-\uDBFF]/.test(parsed.summary)) return false
@@ -267,7 +276,8 @@ async function withCollectorWriter(
         const read = sync || !source || fallback ? titleReaders[data.agentName] : undefined
         applyCollectorTitles(db, data, read, sync, fallback)
       }
-      return writer.writeSession(data)
+      // The collector reduces events under a session lock. File size does not order its snapshots.
+      return writer.writeSession(data, { mode: 'snapshot' })
     })
   } finally {
     if (db) closeDatabase(db)

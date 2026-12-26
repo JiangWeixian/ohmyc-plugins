@@ -137,3 +137,18 @@ Before opening a pull request:
 2. Run `./node_modules/.bin/changeset status` when the package changes.
 3. Update README or this guide when commands, install paths, or runtime behavior change.
 4. Fill the project PR template with a summary and verified test results.
+
+## Timeline storage and maintenance
+
+The private Bun workspace `packages/timeline` owns the v5 schema, SQLite
+migrations, parser, writer, usage ledger and history import. Both Bun and
+Node bundle its source. Run `bun install --frozen-lockfile` and `bun run build`
+at the repository root. Include updated plugin bundles in Git. From
+`plugins/timeline`, use `npm pack --dry-run --json` to check package contents.
+
+For registration, diagnostics, empty sync, replay and uninstall, run
+`python3 scripts/verify-maintenance.py all` from the root with jq on PATH.
+It creates a private temporary home and leaves evidence outside it. Only
+the GitHub-hosted job runs `ci-transcript` and the core transcript fixtures.
+The full plugin suite also creates synthetic transcripts. Skip it locally
+when transcript writes are prohibited. Never set CI flags to bypass guards.

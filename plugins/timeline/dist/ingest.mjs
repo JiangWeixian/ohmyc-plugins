@@ -1,11 +1,350 @@
 #!/usr/bin/env node
 
-// ../../node_modules/.bun/@ohmyc+timeline@..+..+vendor+ohmyc-timeline-usage-v5-8b84a5e640bd.tgz/node_modules/@ohmyc/timeline/dist/chunk-3DZYXYFD.js
+// ../../packages/timeline/src/db.ts
+import { mkdirSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+// ../../packages/timeline/src/schema.ts
+var CURRENT_SCHEMA_VERSION = 5;
+var USAGE_SCHEMA_SQL = `
+CREATE TABLE IF NOT EXISTS token_usage_events (
+  source TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  event_key TEXT NOT NULL,
+  occurred_at INTEGER NOT NULL,
+  tokens_input INTEGER NOT NULL CHECK(tokens_input >= 0),
+  tokens_output INTEGER NOT NULL CHECK(tokens_output >= 0),
+  tokens_cached INTEGER NOT NULL CHECK(tokens_cached >= 0),
+  model TEXT,
+  ingested_at INTEGER NOT NULL,
+  PRIMARY KEY(source, session_id, event_key)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_time ON token_usage_events(occurred_at);
+CREATE TABLE IF NOT EXISTS usage_event_coverage (
+  source TEXT NOT NULL,
+  session_id TEXT NOT NULL,
+  status TEXT NOT NULL CHECK(status IN ('complete','partial','unavailable')),
+  reconciled_total INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  PRIMARY KEY(source, session_id)
+);
+`;
+var SCHEMA_SQL = `
+CREATE TABLE sessions (
+  session_id        TEXT PRIMARY KEY,
+  project           TEXT NOT NULL,
+  agent_name        TEXT,
+  started_at        INTEGER NOT NULL,
+  ended_at          INTEGER NOT NULL,
+  duration_ms       INTEGER NOT NULL,
+  turns             INTEGER NOT NULL,
+  tokens_input      INTEGER NOT NULL DEFAULT 0,
+  tokens_output     INTEGER NOT NULL DEFAULT 0,
+  tokens_cached     INTEGER NOT NULL DEFAULT 0,
+  summary           TEXT,
+  summary_source    TEXT NOT NULL,
+  transcript_path   TEXT NOT NULL,
+  last_offset       INTEGER NOT NULL,
+  ingested_at       INTEGER NOT NULL,
+  model             TEXT,
+  token_status TEXT NOT NULL DEFAULT 'legacy'
+);
+
+CREATE INDEX idx_sessions_started_at ON sessions(started_at DESC);
+CREATE INDEX idx_sessions_project    ON sessions(project, started_at DESC);
+
+CREATE TABLE session_tools (
+  session_id  TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+  tool_name   TEXT NOT NULL,
+  call_count  INTEGER NOT NULL DEFAULT 1,
+  PRIMARY KEY (session_id, tool_name)
+);
+
+CREATE TABLE session_skills (
+  session_id  TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+  skill_name  TEXT NOT NULL,
+  PRIMARY KEY (session_id, skill_name)
+);
+
+CREATE TABLE meta (
+  key    TEXT PRIMARY KEY,
+  value  TEXT NOT NULL
+);
+${USAGE_SCHEMA_SQL}
+`;
+var MIGRATIONS = {
+  1: "",
+  2: "ALTER TABLE sessions ADD COLUMN model TEXT;",
+  3: "ALTER TABLE sessions ADD COLUMN agent_name TEXT;",
+  4: "ALTER TABLE sessions ADD COLUMN token_status TEXT NOT NULL DEFAULT 'legacy';",
+  5: USAGE_SCHEMA_SQL
+};
+
+// ../../packages/timeline/src/migrate.ts
+function migrate(db, options) {
+  const apply = db.transaction(() => {
+    const targetVersion = options?.currentSchemaVersion ?? CURRENT_SCHEMA_VERSION;
+    const migrations = options?.migrations ?? MIGRATIONS;
+    const metaTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").get();
+    if (!metaTable) {
+      db.exec(SCHEMA_SQL);
+      db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)").run(String(targetVersion));
+      return;
+    }
+    const versionRow = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
+    let currentVersion = versionRow ? Number.parseInt(versionRow.value, 10) : 0;
+    if (Number.isNaN(currentVersion)) {
+      currentVersion = 0;
+    }
+    const applyMigrations = () => {
+      while (currentVersion < targetVersion) {
+        const nextVersion = currentVersion + 1;
+        const migrationSql = migrations[nextVersion];
+        if (migrationSql === void 0) {
+          throw new Error(`Missing migration for version ${nextVersion}`);
+        }
+        if (migrationSql) {
+          try {
+            db.exec(migrationSql);
+          } catch (error) {
+            if (!/duplicate column name/i.test(error?.message ?? "")) {
+              throw error;
+            }
+          }
+        }
+        db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)").run(String(nextVersion));
+        currentVersion = nextVersion;
+      }
+    };
+    applyMigrations();
+  });
+  apply();
+}
+
+// ../../packages/timeline/src/node-sqlite.ts
+function openNodeSqliteDatabase(dbPath) {
+  let nativeDb;
+  try {
+    const { DatabaseSync } = loadNodeSqliteModule();
+    nativeDb = new DatabaseSync(dbPath);
+  } catch (error) {
+    if (isMissingNodeSqlite(error)) {
+      throw new Error("Timeline requires Node 22+ because it uses node:sqlite");
+    }
+    throw error;
+  }
+  return wrapNodeSqlite(nativeDb);
+}
+function loadNodeSqliteModule() {
+  const module = process.getBuiltinModule?.(`node:${"sqlite"}`);
+  if (!module) {
+    throw new Error("Timeline requires Node 22+ because it uses node:sqlite");
+  }
+  return module;
+}
+function wrapNodeSqlite(nativeDb) {
+  return {
+    exec: (sql) => nativeDb.exec(sql),
+    prepare: (sql) => {
+      const statement = nativeDb.prepare(sql);
+      return {
+        run: (...params) => {
+          statement.run(...params);
+        },
+        get: (...params) => statement.get(...params),
+        all: (...params) => statement.all(...params)
+      };
+    },
+    transaction: (fn) => () => {
+      nativeDb.exec("BEGIN IMMEDIATE");
+      try {
+        fn();
+        nativeDb.exec("COMMIT");
+      } catch (error) {
+        nativeDb.exec("ROLLBACK");
+        throw error;
+      }
+    },
+    close: () => nativeDb.close()
+  };
+}
+function isMissingNodeSqlite(error) {
+  return error instanceof Error && (error.message.includes("node:sqlite") || error.message.includes("No such built-in module") || error.message.includes("Unknown built-in module"));
+}
+
+// ../../packages/timeline/src/db.ts
+function getDefaultDbPath() {
+  const home = process.env.OHMYC_HOME || path.join(os.homedir(), ".config", "ohmyc");
+  return path.join(home, "timeline.db");
+}
+function openDatabase(options) {
+  const dbPath = options?.dbPath ?? getDefaultDbPath();
+  const dbDir = path.dirname(dbPath);
+  mkdirSync(dbDir, { recursive: true });
+  const db = openNodeSqliteDatabase(dbPath);
+  const busyTimeoutMs = options?.busyTimeoutMs ?? 2e3;
+  if (!Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0) {
+    db.close();
+    throw new Error("Invalid SQLite busy timeout");
+  }
+  try {
+    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
+    db.exec("PRAGMA journal_mode = WAL");
+    db.exec("PRAGMA foreign_keys = ON");
+    migrate(db);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  return db;
+}
+function closeDatabase(db) {
+  db.close();
+}
+
+// ../../packages/timeline/src/ingest.ts
+import { closeSync, openSync, readSync, statSync } from "node:fs";
+import os2 from "node:os";
+import path2 from "node:path";
+
+// ../../packages/timeline/src/claude-usage.ts
+function collectClaudeUsage(records) {
+  const messages = /* @__PURE__ */ new Map();
+  let anonymous = 0;
+  for (const value of records) {
+    const row = object(value);
+    const message = object(row?.message);
+    const usage = object(message?.usage);
+    if (row?.type !== "assistant" || message?.role !== "assistant" || !usage) {
+      continue;
+    }
+    const id = typeof message.id === "string" && message.id ? `id:${message.id}` : `row:${anonymous++}`;
+    messages.set(id, usage);
+  }
+  let tokensInput = 0;
+  let tokensOutput = 0;
+  let tokensCached = 0;
+  for (const usage of messages.values()) {
+    const parts = Array.isArray(usage.iterations) && usage.iterations.length > 0 ? usage.iterations : [usage];
+    for (const part of parts) {
+      const item = object(part);
+      tokensInput += count(item?.input_tokens);
+      tokensOutput += count(item?.output_tokens);
+      tokensCached += count(item?.cache_read_input_tokens) + count(item?.cache_creation_input_tokens);
+    }
+  }
+  return { tokensInput, tokensOutput, tokensCached };
+}
+function object(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+}
+function count(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+// ../../packages/timeline/src/usage-events.ts
+var record = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
+var count2 = (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+function readRows(lines, source, resume, visit) {
+  const supported = ["codex", "claude", "claude-cli"].includes(source);
+  let partial = false;
+  let model = resume?.model ?? null;
+  let offset = resume?.fileSize ?? 0;
+  let previous = { input: resume?.tokensInput ?? 0, output: resume?.tokensOutput ?? 0, cached: resume?.tokensCached ?? 0 };
+  let usesCumulative = false;
+  let partialTurn = false;
+  const events = /* @__PURE__ */ new Map();
+  for (const line of lines) {
+    const position = offset;
+    offset += Buffer.byteLength(line, "utf8") + 1;
+    if (!line.trim()) {
+      continue;
+    }
+    let row;
+    try {
+      row = record(JSON.parse(line));
+    } catch {
+      partial = true;
+      continue;
+    }
+    if (row) visit?.(row);
+    if (!row || !supported) {
+      continue;
+    }
+    const payload = record(row.payload);
+    if (row.type === "turn_context" && typeof payload?.model === "string") {
+      model = payload.model;
+    }
+    const occurredAt = typeof row.timestamp === "string" ? Date.parse(row.timestamp) : Number.NaN;
+    if (source === "codex") {
+      const perTurn = row.type === "turn.completed";
+      if (perTurn && usesCumulative) {
+        continue;
+      }
+      const info = row.type === "event_msg" && payload?.type === "token_count" ? record(payload.info) : void 0;
+      const usage = record(info?.total_token_usage) ?? (info && "input_tokens" in info ? info : void 0) ?? (row.type === "turn.completed" ? record(row.usage) : void 0);
+      if (!usage) {
+        continue;
+      }
+      if (!perTurn && !usesCumulative) {
+        events.clear();
+        usesCumulative = true;
+      }
+      const input = usage.input_tokens;
+      const output = usage.output_tokens;
+      const cached = usage.cached_input_tokens ?? 0;
+      if (![input, output, cached].every(count2) || cached > input) {
+        if (perTurn) partialTurn = true;
+        else partial = true;
+        continue;
+      }
+      const delta = perTurn ? { input, output, cached } : { input: input - previous.input, output: output - previous.output, cached: cached - previous.cached };
+      if (!perTurn) {
+        previous = { input, output, cached };
+      }
+      if (!Number.isFinite(occurredAt) || delta.input < 0 || delta.output < 0 || delta.cached < 0 || delta.cached > delta.input) {
+        if (perTurn) partialTurn = true;
+        else partial = true;
+        continue;
+      }
+      if (delta.input + delta.output === 0) {
+        continue;
+      }
+      events.set(`line:${position}`, {
+        eventKey: `line:${position}`,
+        occurredAt,
+        tokensInput: delta.input - delta.cached,
+        tokensOutput: delta.output,
+        tokensCached: delta.cached,
+        model
+      });
+    } else {
+      const message = record(row.message);
+      if (row.type !== "assistant" || message?.role !== "assistant" || !record(message.usage)) {
+        continue;
+      }
+      const key = typeof message.id === "string" && message.id ? `message:${message.id}` : `line:${position}`;
+      if (!Number.isFinite(occurredAt)) {
+        partial = true;
+        events.delete(key);
+        continue;
+      }
+      const usage = collectClaudeUsage([row]);
+      events.set(key, { eventKey: key, occurredAt, ...usage, model: typeof message.model === "string" ? message.model : null });
+    }
+  }
+  if (!supported) return { events: [], status: "unavailable" };
+  if (!usesCumulative && partialTurn) partial = true;
+  return { events: [...events.values()], status: partial ? "partial" : resume || events.size > 0 ? "complete" : "unavailable" };
+}
+
+// ../../packages/timeline/src/tokens.ts
 function totalSessionTokens(session) {
   return session.tokens_input + session.tokens_output + (session.agent_name === "codex" ? 0 : session.tokens_cached);
 }
 
-// ../../node_modules/.bun/@ohmyc+timeline@..+..+vendor+ohmyc-timeline-usage-v5-8b84a5e640bd.tgz/node_modules/@ohmyc/timeline/dist/chunk-HH4GFJS4.js
+// ../../packages/timeline/src/usage-storage.ts
 function storeUsageDetails(db, session, details, ingestedAt, carriedTokens) {
   const insertUsage = db.prepare(`INSERT INTO token_usage_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(source, session_id, event_key) DO UPDATE SET
@@ -31,8 +370,10 @@ function storeUsageDetails(db, session, details, ingestedAt, carriedTokens) {
   }
   coverage.run(source, session.session_id, status, total, ingestedAt);
 }
+
+// ../../packages/timeline/src/writer.ts
 function createWriter(db) {
-  const checkExisting = db.prepare("SELECT 1 FROM sessions WHERE session_id = ?");
+  const checkExisting = db.prepare("SELECT transcript_path, last_offset FROM sessions WHERE session_id = ?");
   const upsertSession = db.prepare(`
     INSERT INTO sessions (
       session_id, project, agent_name, started_at, ended_at, duration_ms,
@@ -55,11 +396,16 @@ function createWriter(db) {
   const insertSkill = db.prepare("INSERT OR REPLACE INTO session_skills (session_id, skill_name) VALUES (?, ?)");
   return {
     writeSession(data, options) {
-      const existingRow = checkExisting.get(data.sessionId);
-      const sessionsInserted = existingRow ? 0 : 1;
-      const sessionsUpdated = existingRow ? 1 : 0;
-      const ingestedAt = Date.now();
+      let sessionsInserted = 0;
+      let sessionsUpdated = 0;
       const transaction = db.transaction(() => {
+        const previous = checkExisting.get(data.sessionId);
+        if (options?.mode !== "snapshot" && previous?.transcript_path === data.transcriptPath && previous.last_offset > data.fileSize) {
+          return;
+        }
+        sessionsInserted = previous ? 0 : 1;
+        sessionsUpdated = previous ? 1 : 0;
+        const ingestedAt = Date.now();
         options?.beforeWrite?.(ingestedAt);
         upsertSession.run(
           data.sessionId,
@@ -109,58 +455,17 @@ function createWriter(db) {
   };
 }
 
-// ../../node_modules/.bun/@ohmyc+timeline@..+..+vendor+ohmyc-timeline-usage-v5-8b84a5e640bd.tgz/node_modules/@ohmyc/timeline/dist/chunk-FYCCZAWM.js
-import { closeSync, openSync, readSync, statSync } from "fs";
-import os from "os";
-import path from "path";
-function collectClaudeUsage(records) {
-  const messages = /* @__PURE__ */ new Map();
-  let anonymous = 0;
-  for (const value of records) {
-    const row = object(value);
-    const message = object(row?.message);
-    const usage = object(message?.usage);
-    if (row?.type !== "assistant" || message?.role !== "assistant" || !usage) {
-      continue;
-    }
-    const id = typeof message.id === "string" && message.id ? `id:${message.id}` : `row:${anonymous++}`;
-    messages.set(id, usage);
-  }
-  let tokensInput = 0;
-  let tokensOutput = 0;
-  let tokensCached = 0;
-  for (const usage of messages.values()) {
-    const parts = Array.isArray(usage.iterations) && usage.iterations.length > 0 ? usage.iterations : [usage];
-    for (const part of parts) {
-      const item = object(part);
-      tokensInput += count(item?.input_tokens);
-      tokensOutput += count(item?.output_tokens);
-      tokensCached += count(item?.cache_read_input_tokens) + count(item?.cache_creation_input_tokens);
-    }
-  }
-  return { tokensInput, tokensOutput, tokensCached };
-}
-function object(value) {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? value : void 0;
-}
-function count(value) {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
-}
-var record = (value) => value && typeof value === "object" && !Array.isArray(value) ? value : void 0;
-var count2 = (n) => typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
-function* transcriptLines(file, position = 0) {
+// ../../packages/timeline/src/ingest.ts
+function* transcriptLines(file, size, offset = 0) {
   const fd = openSync(file, "r");
   try {
     let buffer = Buffer.allocUnsafe(256 * 1024);
     let pending = 0;
-    while (true) {
-      const count3 = readSync(fd, buffer, pending, buffer.length - pending, position);
-      position += count3;
+    while (offset < size) {
+      const count3 = readSync(fd, buffer, pending, Math.min(size - offset, buffer.length - pending), offset);
+      if (!count3) throw new Error("Transcript truncated during read");
+      offset += count3;
       const chunk = buffer.subarray(0, pending + count3);
-      if (!count3) {
-        if (pending) yield chunk.toString("utf8");
-        return;
-      }
       let start = 0;
       for (let end; (end = chunk.indexOf(10, start)) !== -1; start = end + 1) {
         yield chunk.toString("utf8", start, end);
@@ -169,114 +474,30 @@ function* transcriptLines(file, position = 0) {
       if (pending === buffer.length) buffer = Buffer.allocUnsafe(pending * 2);
       chunk.copy(buffer, 0, start);
     }
+    if (pending) yield buffer.toString("utf8", 0, pending);
   } finally {
     closeSync(fd);
   }
 }
-function readRows(lines, source, transcriptPath, visit, resume) {
-  const supported = ["codex", "claude", "claude-cli"].includes(source);
-  let partial = false;
-  let model = resume?.model ?? null;
-  let offset = resume?.fileSize ?? 0;
-  let previous = { input: resume?.tokensInput ?? 0, output: resume?.tokensOutput ?? 0, cached: resume?.tokensCached ?? 0 };
-  const events = /* @__PURE__ */ new Map();
-  for (const line of lines) {
-    const position = offset;
-    offset += Buffer.byteLength(line, "utf8") + 1;
-    if (!line.trim()) {
-      continue;
-    }
-    let row;
-    try {
-      row = record(JSON.parse(line));
-    } catch {
-      if (visit) {
-        try {
-          row = record(JSON.parse(line.trim()));
-        } catch {
-          console.error(`Malformed JSON line in ${transcriptPath}: ${line.trim().slice(0, 200)}`);
-        }
-        if (row) visit(row);
-      }
-      partial = true;
-      continue;
-    }
-    if (row) visit?.(row);
-    if (!row || !supported) {
-      continue;
-    }
-    const payload = record(row.payload);
-    if (row.type === "turn_context" && typeof payload?.model === "string") {
-      model = payload.model;
-    }
-    const occurredAt = typeof row.timestamp === "string" ? Date.parse(row.timestamp) : Number.NaN;
-    if (source === "codex") {
-      const info = row.type === "event_msg" && payload?.type === "token_count" ? record(payload.info) : void 0;
-      const usage = record(info?.total_token_usage) ?? (info && "input_tokens" in info ? info : void 0) ?? (row.type === "turn.completed" ? record(row.usage) : void 0);
-      if (!usage) {
-        continue;
-      }
-      const input = usage.input_tokens;
-      const output = usage.output_tokens;
-      const cached = usage.cached_input_tokens ?? 0;
-      if (![input, output, cached].every(count2) || cached > input) {
-        partial = true;
-        continue;
-      }
-      const delta = { input: input - previous.input, output: output - previous.output, cached: cached - previous.cached };
-      previous = { input, output, cached };
-      if (!Number.isFinite(occurredAt) || delta.input < 0 || delta.output < 0 || delta.cached < 0 || delta.cached > delta.input) {
-        partial = true;
-        continue;
-      }
-      if (delta.input + delta.output === 0) {
-        continue;
-      }
-      events.set(`line:${position}`, {
-        eventKey: `line:${position}`,
-        occurredAt,
-        tokensInput: delta.input - delta.cached,
-        tokensOutput: delta.output,
-        tokensCached: delta.cached,
-        model
-      });
-    } else {
-      const message = record(row.message);
-      if (row.type !== "assistant" || message?.role !== "assistant" || !record(message.usage)) {
-        continue;
-      }
-      const key = typeof message.id === "string" && message.id ? `message:${message.id}` : `line:${position}`;
-      if (!Number.isFinite(occurredAt)) {
-        partial = true;
-        events.delete(key);
-        continue;
-      }
-      const usage = collectClaudeUsage([row]);
-      events.set(key, { eventKey: key, occurredAt, ...usage, model: typeof message.model === "string" ? message.model : null });
-    }
-  }
-  if (!supported) return { events: [], status: "unavailable" };
-  return { events: [...events.values()], status: partial ? "partial" : resume || events.size > 0 ? "complete" : "unavailable" };
-}
-function parseTranscript(sessionId, transcriptPath, options) {
-  const agentName = options?.agentName ?? "claude";
+function parseTranscript(sessionId, transcriptPath, options = {}) {
+  const agentName = options.agentName ?? "claude";
   if (agentName === "codex") {
     return parseCodexTranscript(sessionId, transcriptPath, options);
   }
-  const fileStat = statSync(transcriptPath);
-  const fileSize = fileStat.size;
-  const resume = options?.resume;
+  const { resume } = options;
+  const fileSize = statSync(transcriptPath).size;
   let firstTimestamp = resume?.startedAt ?? null;
   let lastTimestamp = resume?.endedAt ?? null;
   let turns = resume?.turns ?? 0;
-  let firstUserMessage = turns ? resume.summary : null;
+  let firstUserMessage = resume?.turns ? resume.summary : null;
   const usageRecords = [];
   const toolCounts = new Map(resume?.tools.map((tool) => [tool.toolName, tool.callCount]));
   const skills = new Set(resume?.skills);
   let summary = resume?.summarySource === "auto" && (turns || resume.summary !== "(untitled session)") ? resume.summary : null;
   let summarySource = summary === null ? "first_message" : "auto";
   let model = resume?.model ?? null;
-  const usageDetails = readRows(transcriptLines(transcriptPath, resume?.fileSize), agentName, transcriptPath, (parsed) => {
+  const lines = transcriptLines(transcriptPath, fileSize, resume?.fileSize);
+  const usageDetails = readRows(lines, agentName, resume, (parsed) => {
     const timestamp2 = parsed.timestamp;
     if (typeof timestamp2 === "string") {
       const ts = new Date(timestamp2).getTime();
@@ -293,11 +514,11 @@ function parseTranscript(sessionId, transcriptPath, options) {
     if (type === "user") {
       const message = parsed.message;
       if (message?.role === "user") {
-        const content2 = message.content;
-        if (typeof content2 === "string") {
+        const content = message.content;
+        if (typeof content === "string") {
           turns++;
           if (firstUserMessage === null) {
-            firstUserMessage = content2;
+            firstUserMessage = content;
           }
         }
       }
@@ -309,9 +530,9 @@ function parseTranscript(sessionId, transcriptPath, options) {
           model = message.model;
         }
         if (message.usage) usageRecords.push({ type, message: { role: message.role, id: message.id, usage: message.usage } });
-        const content2 = message.content;
-        if (Array.isArray(content2)) {
-          for (const block of content2) {
+        const content = message.content;
+        if (Array.isArray(content)) {
+          for (const block of content) {
             if (block.type === "tool_use" && typeof block.name === "string") {
               const toolName = block.name;
               toolCounts.set(toolName, (toolCounts.get(toolName) || 0) + 1);
@@ -333,7 +554,7 @@ function parseTranscript(sessionId, transcriptPath, options) {
         summarySource = "auto";
       }
     }
-  }, resume);
+  });
   if (summary === null && firstUserMessage !== null) {
     summary = truncateSummary(firstUserMessage);
   }
@@ -363,9 +584,8 @@ function parseTranscript(sessionId, transcriptPath, options) {
     model
   };
 }
-function parseCodexTranscript(sessionId, transcriptPath, { onCodexRecord, resume }) {
-  const fileStat = statSync(transcriptPath);
-  const fileSize = fileStat.size;
+function parseCodexTranscript(sessionId, transcriptPath, { resume, onCodexRecord }) {
+  const fileSize = statSync(transcriptPath).size;
   let firstTimestamp = resume?.startedAt ?? null;
   let lastTimestamp = resume?.endedAt ?? null;
   let project2 = resume?.project ?? "unknown";
@@ -375,9 +595,12 @@ function parseCodexTranscript(sessionId, transcriptPath, { onCodexRecord, resume
   let tokensInput = resume?.tokensInput ?? 0;
   let tokensOutput = resume?.tokensOutput ?? 0;
   let tokensCached = resume?.tokensCached ?? 0;
+  let hasCumulativeUsage = false;
+  const turnUsage = { input: tokensInput, output: tokensOutput, cached: tokensCached };
   const toolCounts = new Map(resume?.tools.map((tool) => [tool.toolName, tool.callCount]));
   const skills = new Set(resume?.skills);
-  const usageDetails = readRows(transcriptLines(transcriptPath, resume?.fileSize), "codex", transcriptPath, (parsed) => {
+  const lines = transcriptLines(transcriptPath, fileSize, resume?.fileSize);
+  const usageDetails = readRows(lines, "codex", resume, (parsed) => {
     onCodexRecord?.(parsed);
     const timestamp2 = parsed.timestamp;
     if (typeof timestamp2 === "string") {
@@ -390,9 +613,9 @@ function parseCodexTranscript(sessionId, transcriptPath, { onCodexRecord, resume
     if (parsed.type === "turn.completed") {
       const usage = extractCodexTokenUsage(parsed.usage);
       if (usage) {
-        tokensInput = usage.input ?? tokensInput;
-        tokensOutput = usage.output ?? tokensOutput;
-        tokensCached = usage.cached ?? tokensCached;
+        turnUsage.input += usage.input ?? 0;
+        turnUsage.output += usage.output ?? 0;
+        turnUsage.cached += usage.cached ?? 0;
       }
     }
     const payload = parsed.payload;
@@ -413,6 +636,7 @@ function parseCodexTranscript(sessionId, transcriptPath, { onCodexRecord, resume
     if (parsed.type === "event_msg" && payload.type === "token_count") {
       const usage = extractCodexTokenUsage(payload.info);
       if (usage) {
+        hasCumulativeUsage = true;
         tokensInput = usage.input ?? tokensInput;
         tokensOutput = usage.output ?? tokensOutput;
         tokensCached = usage.cached ?? tokensCached;
@@ -443,7 +667,12 @@ function parseCodexTranscript(sessionId, transcriptPath, { onCodexRecord, resume
         }
       }
     }
-  }, resume);
+  });
+  if (!hasCumulativeUsage) {
+    tokensInput = turnUsage.input;
+    tokensOutput = turnUsage.output;
+    tokensCached = turnUsage.cached;
+  }
   const summary = firstUserMessage ? truncateSummary(firstUserMessage) : "(untitled session)";
   const startedAt = firstTimestamp ?? Date.now();
   const endedAt = lastTimestamp ?? Date.now();
@@ -554,7 +783,7 @@ function truncateSummary(value) {
   return value.length > 140 ? value.slice(0, 140) : value;
 }
 function displayProject(project2) {
-  const homeDir = os.homedir();
+  const homeDir = os2.homedir();
   if (project2.startsWith(homeDir)) {
     return `~${project2.slice(homeDir.length)}`;
   }
@@ -567,219 +796,18 @@ function decodeProjectName(encodedName) {
   return encodedName.replaceAll("-", "/");
 }
 function extractProjectFromPath(transcriptPath) {
-  const parts = transcriptPath.split(path.sep);
+  const parts = transcriptPath.split(path2.sep);
   const projectsIndex = parts.indexOf("projects");
   if (projectsIndex !== -1 && projectsIndex + 1 < parts.length) {
     const encodedName = parts[projectsIndex + 1];
     const absolutePath = decodeProjectName(encodedName);
-    const homeDir = os.homedir();
+    const homeDir = os2.homedir();
     if (absolutePath.startsWith(homeDir)) {
       return `~${absolutePath.slice(homeDir.length)}`;
     }
     return absolutePath;
   }
   return "unknown";
-}
-
-// ../../node_modules/.bun/@ohmyc+timeline@..+..+vendor+ohmyc-timeline-usage-v5-8b84a5e640bd.tgz/node_modules/@ohmyc/timeline/dist/chunk-FSXI6P5L.js
-var CURRENT_SCHEMA_VERSION = 5;
-var USAGE_SCHEMA_SQL = `
-CREATE TABLE IF NOT EXISTS token_usage_events (
-  source TEXT NOT NULL,
-  session_id TEXT NOT NULL,
-  event_key TEXT NOT NULL,
-  occurred_at INTEGER NOT NULL,
-  tokens_input INTEGER NOT NULL CHECK(tokens_input >= 0),
-  tokens_output INTEGER NOT NULL CHECK(tokens_output >= 0),
-  tokens_cached INTEGER NOT NULL CHECK(tokens_cached >= 0),
-  model TEXT,
-  ingested_at INTEGER NOT NULL,
-  PRIMARY KEY(source, session_id, event_key)
-);
-CREATE INDEX IF NOT EXISTS idx_usage_time ON token_usage_events(occurred_at);
-CREATE TABLE IF NOT EXISTS usage_event_coverage (
-  source TEXT NOT NULL,
-  session_id TEXT NOT NULL,
-  status TEXT NOT NULL CHECK(status IN ('complete','partial','unavailable')),
-  reconciled_total INTEGER NOT NULL,
-  updated_at INTEGER NOT NULL,
-  PRIMARY KEY(source, session_id)
-);
-`;
-var SCHEMA_SQL = `
-CREATE TABLE sessions (
-  session_id        TEXT PRIMARY KEY,
-  project           TEXT NOT NULL,
-  agent_name        TEXT,
-  started_at        INTEGER NOT NULL,
-  ended_at          INTEGER NOT NULL,
-  duration_ms       INTEGER NOT NULL,
-  turns             INTEGER NOT NULL,
-  tokens_input      INTEGER NOT NULL DEFAULT 0,
-  tokens_output     INTEGER NOT NULL DEFAULT 0,
-  tokens_cached     INTEGER NOT NULL DEFAULT 0,
-  summary           TEXT,
-  summary_source    TEXT NOT NULL,
-  transcript_path   TEXT NOT NULL,
-  last_offset       INTEGER NOT NULL,
-  ingested_at       INTEGER NOT NULL,
-  model             TEXT,
-  token_status TEXT NOT NULL DEFAULT 'legacy'
-);
-
-CREATE INDEX idx_sessions_started_at ON sessions(started_at DESC);
-CREATE INDEX idx_sessions_project    ON sessions(project, started_at DESC);
-
-CREATE TABLE session_tools (
-  session_id  TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-  tool_name   TEXT NOT NULL,
-  call_count  INTEGER NOT NULL DEFAULT 1,
-  PRIMARY KEY (session_id, tool_name)
-);
-
-CREATE TABLE session_skills (
-  session_id  TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
-  skill_name  TEXT NOT NULL,
-  PRIMARY KEY (session_id, skill_name)
-);
-
-CREATE TABLE meta (
-  key    TEXT PRIMARY KEY,
-  value  TEXT NOT NULL
-);
-${USAGE_SCHEMA_SQL}
-`;
-var MIGRATIONS = {
-  1: "",
-  2: "ALTER TABLE sessions ADD COLUMN model TEXT;",
-  3: "ALTER TABLE sessions ADD COLUMN agent_name TEXT;",
-  4: "ALTER TABLE sessions ADD COLUMN token_status TEXT NOT NULL DEFAULT 'legacy';",
-  5: USAGE_SCHEMA_SQL
-};
-
-// ../../node_modules/.bun/@ohmyc+timeline@..+..+vendor+ohmyc-timeline-usage-v5-8b84a5e640bd.tgz/node_modules/@ohmyc/timeline/dist/chunk-TYMWVW4H.js
-function migrate(db, options) {
-  const apply = db.transaction(() => {
-    const targetVersion = options?.currentSchemaVersion ?? CURRENT_SCHEMA_VERSION;
-    const migrations = options?.migrations ?? MIGRATIONS;
-    const metaTable = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='meta'").get();
-    if (!metaTable) {
-      db.exec(SCHEMA_SQL);
-      db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)").run(String(targetVersion));
-      return;
-    }
-    const versionRow = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get();
-    let currentVersion = versionRow ? Number.parseInt(versionRow.value, 10) : 0;
-    if (Number.isNaN(currentVersion)) {
-      currentVersion = 0;
-    }
-    const applyMigrations = () => {
-      while (currentVersion < targetVersion) {
-        const nextVersion = currentVersion + 1;
-        const migrationSql = migrations[nextVersion];
-        if (migrationSql === void 0) {
-          throw new Error(`Missing migration for version ${nextVersion}`);
-        }
-        if (migrationSql) {
-          try {
-            db.exec(migrationSql);
-          } catch (error) {
-            if (!/duplicate column name/i.test(error?.message ?? "")) {
-              throw error;
-            }
-          }
-        }
-        db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)").run(String(nextVersion));
-        currentVersion = nextVersion;
-      }
-    };
-    applyMigrations();
-  });
-  apply();
-}
-
-// ../../node_modules/.bun/@ohmyc+timeline@..+..+vendor+ohmyc-timeline-usage-v5-8b84a5e640bd.tgz/node_modules/@ohmyc/timeline/dist/chunk-3K3NWBLL.js
-function openNodeSqliteDatabase(dbPath) {
-  let nativeDb;
-  try {
-    const { DatabaseSync } = loadNodeSqliteModule();
-    nativeDb = new DatabaseSync(dbPath);
-  } catch (error) {
-    if (isMissingNodeSqlite(error)) {
-      throw new Error("Timeline requires Node 22+ because it uses node:sqlite");
-    }
-    throw error;
-  }
-  return wrapNodeSqlite(nativeDb);
-}
-function loadNodeSqliteModule() {
-  const module = process.getBuiltinModule?.(`node:${"sqlite"}`);
-  if (!module) {
-    throw new Error("Timeline requires Node 22+ because it uses node:sqlite");
-  }
-  return module;
-}
-function wrapNodeSqlite(nativeDb) {
-  return {
-    exec: (sql) => nativeDb.exec(sql),
-    prepare: (sql) => {
-      const statement = nativeDb.prepare(sql);
-      return {
-        run: (...params) => {
-          statement.run(...params);
-        },
-        get: (...params) => statement.get(...params),
-        all: (...params) => statement.all(...params)
-      };
-    },
-    transaction: (fn) => () => {
-      nativeDb.exec("BEGIN IMMEDIATE");
-      try {
-        fn();
-        nativeDb.exec("COMMIT");
-      } catch (error) {
-        nativeDb.exec("ROLLBACK");
-        throw error;
-      }
-    },
-    close: () => nativeDb.close()
-  };
-}
-function isMissingNodeSqlite(error) {
-  return error instanceof Error && (error.message.includes("node:sqlite") || error.message.includes("No such built-in module") || error.message.includes("Unknown built-in module"));
-}
-
-// ../../node_modules/.bun/@ohmyc+timeline@..+..+vendor+ohmyc-timeline-usage-v5-8b84a5e640bd.tgz/node_modules/@ohmyc/timeline/dist/index.js
-import { mkdirSync } from "fs";
-import os2 from "os";
-import path2 from "path";
-function getDefaultDbPath() {
-  const home = process.env.OHMYC_HOME || path2.join(os2.homedir(), ".config", "ohmyc");
-  return path2.join(home, "timeline.db");
-}
-function openDatabase(options) {
-  const dbPath = options?.dbPath ?? getDefaultDbPath();
-  const dbDir = path2.dirname(dbPath);
-  mkdirSync(dbDir, { recursive: true });
-  const db = openNodeSqliteDatabase(dbPath);
-  const busyTimeoutMs = options?.busyTimeoutMs ?? 2e3;
-  if (!Number.isSafeInteger(busyTimeoutMs) || busyTimeoutMs < 0) {
-    db.close();
-    throw new Error("Invalid SQLite busy timeout");
-  }
-  try {
-    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
-    db.exec("PRAGMA journal_mode = WAL");
-    db.exec("PRAGMA foreign_keys = ON");
-    migrate(db);
-  } catch (error) {
-    db.close();
-    throw error;
-  }
-  return db;
-}
-function closeDatabase(db) {
-  db.close();
 }
 
 // ../../node_modules/.bun/cac@6.7.14/node_modules/cac/dist/index.mjs
@@ -4057,23 +4085,30 @@ function readSession(sessionId, transcriptPath, agentName, options = {}) {
   const skills = /* @__PURE__ */ new Set();
   const needsCodexJq = options.preserveJq && codexJqGuard(options.resume?.turns);
   let requiresJq = false;
+  let hasTurnUsage = false;
   const parsed = parseTranscript(sessionId, transcriptPath, {
     agentName,
     resume: options.resume,
     onCodexRecord(row) {
+      if (object2(row)?.type === "turn.completed") hasTurnUsage = true;
       if (needsCodexJq) requiresJq ||= needsCodexJq(row);
       collectCodexReadSkills(row, skills);
     }
   });
   const target = options.raw ?? parsed;
   if (skills.size) target.skills = [.../* @__PURE__ */ new Set([...target.skills ?? [], ...skills])];
-  return { parsed, requiresJq };
+  return { parsed, requiresJq, hasTurnUsage };
 }
 async function runDiskMode(sessionId, transcriptPath, agentName, preserveJq = false, retry = true) {
   const db = openDatabase();
   try {
     let cursor = transcriptUsageAgents.has(agentName) ? transcriptCursor(db, sessionId, transcriptPath, agentName, preserveJq) : void 0;
-    let { parsed, requiresJq } = readSession(sessionId, transcriptPath, agentName, { preserveJq, resume: cursor?.resume });
+    let session = readSession(sessionId, transcriptPath, agentName, { preserveJq, resume: cursor?.resume });
+    if (cursor && session.hasTurnUsage) {
+      if (cursor.resume) session = readSession(sessionId, transcriptPath, agentName, { preserveJq });
+      cursor = void 0;
+    }
+    let { parsed, requiresJq } = session;
     if (requiresJq) return false;
     if (preserveJq && parsed.summarySource === "first_message" && parsed.summary.length === 140 && /[\uD800-\uDBFF]/.test(parsed.summary)) return false;
     if (preserveJq && agentName === "claude") {
@@ -4184,7 +4219,7 @@ async function withCollectorWriter(action, source, refresh = false, hookTitle) {
         const read = sync || !source || fallback ? titleReaders[data.agentName] : void 0;
         applyCollectorTitles(db, data, read, sync, fallback);
       }
-      return writer.writeSession(data);
+      return writer.writeSession(data, { mode: "snapshot" });
     });
   } finally {
     if (db) closeDatabase(db);

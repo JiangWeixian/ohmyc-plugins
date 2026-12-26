@@ -247,8 +247,9 @@ describe('claude/ingest.sh', () => {
       expect(result.status).toBe(0)
 
       const captured = readCaptured()
-      expect(typeof captured.startedAt).toBe('number')
-      expect(typeof captured.endedAt).toBe('number')
+      if (typeof captured.startedAt !== 'number' || typeof captured.endedAt !== 'number') {
+        throw new Error('Expected numeric start and end timestamps')
+      }
       expect(captured.durationMs).toBe(captured.endedAt - captured.startedAt)
       expect(captured.durationMs).toBe(10_000)
     })
@@ -282,7 +283,8 @@ describe('claude/ingest.sh', () => {
       expect(result.status).toBe(0)
 
       const captured = readCaptured()
-      expect(captured.summary.length).toBe(140)
+      expect(captured.summary).toBeTypeOf('string')
+      expect(captured.summary).toHaveLength(140)
       expect(captured.summarySource).toBe('first_message')
     })
 

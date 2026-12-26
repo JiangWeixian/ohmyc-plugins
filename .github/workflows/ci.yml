@@ -43,8 +43,26 @@ jobs:
       - name: Build
         run: bun run build
 
+      - name: Check plugin types
+        working-directory: plugins/timeline
+        run: bun run tsc --noEmit
+
+      - name: Verify maintenance and transcript growth
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python3 scripts/verify-maintenance.py ci-transcript
+
       - name: Test with coverage
+        env:
+          RUNNER_ENVIRONMENT: ${{ runner.environment }}
         run: bun run test:coverage
+
+      - name: Report storage coverage
+        if: always()
+        uses: davelosert/vitest-coverage-report-action@v2
+        with:
+          name: timeline
+          working-directory: packages/timeline
 
       - name: Report Coverage
         if: always()

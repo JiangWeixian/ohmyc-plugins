@@ -1,0 +1,109 @@
+[
+  {
+    "type": "user",
+    "timestamp": "2026-04-30T10:00:00.000Z",
+    "sessionId": "test-session-tools",
+    "message": {
+      "role": "user",
+      "content": "Read this file"
+    },
+    "cwd": "/home/user/project-b"
+  },
+  {
+    "type": "assistant",
+    "timestamp": "2026-04-30T10:00:03.000Z",
+    "sessionId": "test-session-tools",
+    "message": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_001",
+          "name": "Read",
+          "input": {
+            "file_path": "/tmp/test.txt"
+          },
+          "caller": {
+            "type": "direct"
+          }
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 20,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 10
+      },
+      "stop_reason": "tool_use"
+    },
+    "cwd": "/home/user/project-b"
+  },
+  {
+    "type": "user",
+    "timestamp": "2026-04-30T10:00:05.000Z",
+    "sessionId": "test-session-tools",
+    "message": {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_001",
+          "content": "hello world",
+          "is_error": false
+        }
+      ]
+    },
+    "cwd": "/home/user/project-b"
+  },
+  {
+    "type": "assistant",
+    "timestamp": "2026-04-30T10:00:08.000Z",
+    "sessionId": "test-session-tools",
+    "message": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "The file says hello."
+        }
+      ],
+      "usage": {
+        "input_tokens": 5,
+        "output_tokens": 8,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 5
+      },
+      "stop_reason": "end_turn"
+    },
+    "cwd": "/home/user/project-b"
+  },
+  {
+    "type": "assistant",
+    "timestamp": "2026-04-30T10:00:10.000Z",
+    "sessionId": "test-session-tools",
+    "message": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_002",
+          "name": "Bash",
+          "input": {
+            "command": "echo test"
+          },
+          "caller": {
+            "type": "direct"
+          }
+        }
+      ],
+      "usage": {
+        "input_tokens": 3,
+        "output_tokens": 15,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 5
+      },
+      "stop_reason": "tool_use"
+    },
+    "cwd": "/home/user/project-b"
+  }
+]
