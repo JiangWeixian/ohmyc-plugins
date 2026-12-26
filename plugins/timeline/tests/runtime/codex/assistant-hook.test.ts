@@ -30,9 +30,10 @@ describe('Codex assistant hook frames', () => {
     const started = frames({ ...base, hook_event_name: 'PreModelRequest', turn_id: TURN }, 100, 'Title')
     const again = frames({ ...base, hook_event_name: 'PreModelRequest', turn_id: TURN }, 500, 'Title')
     expect(again[1].eventId).toBe(started[1].eventId)
-    // A submitted prompt may still be blocked: it lists the session, nothing more.
+    // A submitted prompt may still be blocked: acknowledge the previous turn without starting work.
     expect(frames({ ...base, hook_event_name: 'UserPromptSubmit', turn_id: TURN, prompt: 'hi' }, 90)).toMatchObject([
       { type: 'sessionReported', open: true },
+      { type: 'promptSubmitted', turnOrder: turnOrder(TURN) },
     ])
     const finished = frames({ ...base, hook_event_name: 'Stop', turn_id: TURN }, 900)
     expect(started.map((f: { type: string }) => f.type)).toEqual(['sessionReported', 'turnStarted'])
@@ -43,6 +44,13 @@ describe('Codex assistant hook frames', () => {
       v: 1, key: { agent: 'codex', sessionId: SESSION }, title: 'Title', cwd: '/work/ohmyc', occurredAtMs: 100,
     })
     expect(started[1].eventId).not.toBe(finished[1].eventId)
+  })
+
+  it('ignores unverified submissions for read receipts', () => {
+    const payload = { ...base, hook_event_name: 'UserPromptSubmit', turn_id: TURN, prompt: 'hello' }
+    for (const fields of [{ agent_id: 'child' }, { thread_id: 'other' }, { prompt: '  ' }, { turn_id: 'x' }]) {
+      expect(frames({ ...payload, ...fields }, 1).some(f => f.type === 'promptSubmitted')).toBe(false)
+    }
   })
 
   it('maps session start, interrupt, and session end', () => {
@@ -166,7 +174,9 @@ describe('Codex assistant hook process', () => {
       event('Interrupt'), event('PreModelRequest', next), event('Stop', next), end)
     expect(events).toMatchObject([
       { key: { sessionId: other }, title: suggestion },
+      { type: 'promptSubmitted', key: { sessionId: other } },
       { key: { sessionId: SESSION }, title: 'Accept suggestion' },
+      { type: 'promptSubmitted', turnOrder: { turnId: next } },
       { open: true }, { type: 'turnStarted', turnOrder: { turnId: next } },
       { open: true }, { type: 'turnFinished', outcome: 'replied', turnOrder: { turnId: next } },
       { open: false },
@@ -180,7 +190,7 @@ describe('Codex assistant hook process', () => {
   ])('keeps temporary forks and real interrupts when the first prompt has %s', async (_, fields) => {
     const events = await receive(tempHome(), fork, JSON.stringify({ ...submit, ...fields }), event('Interrupt'))
     expect(events).toMatchObject([
-      { open: true }, { open: true }, { type: 'turnFinished', outcome: 'interrupted' },
+      { open: true }, { type: 'promptSubmitted' }, { open: true }, { type: 'turnFinished', outcome: 'interrupted' },
     ])
   })
 
@@ -191,7 +201,7 @@ describe('Codex assistant hook process', () => {
   ])('keeps the same prompt with source %s and transcript %s', async (source, transcript_path) => {
     const start = JSON.stringify({ ...base, hook_event_name: 'SessionStart', source, transcript_path })
     expect(await receive(tempHome(), start, JSON.stringify({ ...submit, transcript_path }))).toMatchObject([
-      { open: true }, { open: true, title: suggestion },
+      { open: true }, { open: true, title: suggestion }, { type: 'promptSubmitted' },
     ])
   })
 
@@ -219,15 +229,17 @@ describe('Codex assistant hook process', () => {
       ...(hook === 'UserPromptSubmit' ? { prompt: 'Latest prompt\nmore' } : {}),
     }))
     const types = ['sessionReported']
+    if (hook === 'UserPromptSubmit') types.push('promptSubmitted')
     if (hook === 'PreModelRequest') types.push('turnStarted')
     if (hook === 'Stop') types.push('turnFinished')
     expect(events.map(event => event.type)).toEqual(types)
-    expect(events.map(event => event.title)).toEqual(types.map(() => expected))
+    expect(events.map(event => event.title)).toEqual(types.map(type => type === 'promptSubmitted' ? undefined : expected))
   })
 
   it('writes frames to the OhMyC socket, titled from the prompt when Codex has no name yet', async () => {
     const lines = await receive(tempHome(), prompt)
-    expect(lines.map(line => line.type)).toEqual(['sessionReported'])
+    expect(lines.map(line => line.type)).toEqual(['sessionReported', 'promptSubmitted'])
+    expect(JSON.stringify(lines[1])).not.toContain('Fix the panel')
     expect(lines[0]).toMatchObject({ v: 1, title: 'Fix the panel', key: { agent: 'codex', sessionId: SESSION } })
   })
 

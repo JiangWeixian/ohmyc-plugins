@@ -99,10 +99,19 @@ function frames(input, now, title = "") {
   });
   if (hook === "SessionStart") return [report(true)];
   if (hook === "SessionEnd") return [report(false)];
-  if (hook === "UserPromptSubmit") return [report(true)];
+  const order = turnOrder(payload.turn_id);
+  if (hook === "UserPromptSubmit") {
+    if (!order || !UUID_V7.test(sessionId) || !text2(payload.prompt) || payload.thread_id !== void 0 && payload.thread_id !== sessionId) return [report(true)];
+    return [report(true), {
+      v: 1,
+      type: "promptSubmitted",
+      key: base.key,
+      turnOrder: order,
+      eventId: `codex:submit:${order.turnId}`
+    }];
+  }
   const outcome = FINISHED.get(hook);
   if (hook !== "PreModelRequest" && !outcome) return [];
-  const order = turnOrder(payload.turn_id);
   if (!order) return [report(true)];
   const preview = outcome === "replied" && UUID_V7.test(sessionId) && (payload.thread_id === void 0 || payload.thread_id === sessionId) ? replyPreview(payload.last_assistant_message) : void 0;
   return [report(true), {

@@ -4,6 +4,7 @@
 
 ### Patch Changes
 
+- Report Antigravity side questions to the OhMyC desktop panel so their replies appear on the parent session without interrupting other work. Forward verified Codex and Claude Code prompt submissions so OhMyC can acknowledge the preceding result in that conversation.
 - 2d9c45b: Send optional live reply previews to the OhMyC desktop assistant for
   Codex, interactive Claude Code, and OpenCode v2.
 

@@ -32,7 +32,7 @@ type Permission = Session & {
   sourceId: string
   request: { key: Session['key']; requestId: string; summary: string; occurredAtMs: number }
 }
-type Observation = Stop | Binding | Permission | (Prompt & {
+type Observation = Stop | Binding | Permission | (Prompt & { kind: 'submit' }) | (Prompt & {
   kind: 'terminal'
   occurredAtMs: number
   outcome: TurnOutcome
@@ -70,22 +70,26 @@ function write(socket: Socket, event: object): Promise<boolean> {
   })
 }
 
-async function finishHook(info: Prompt, outcome: TurnOutcome, occurredAtMs: number, preview?: string) {
-  const title = paneTitle(info.key.sessionId, info.file)
+async function waitForPrompt(info: Prompt) {
   const deadline = Date.now() + 1500
   do {
     const rows = transcriptAt(info.file)?.rows ?? []
     const order = promptTurn(rows, info.key.sessionId, info.promptId)
-    if (order) {
-      return sendAssistantEvents(endpoint, [{
-        type: 'turnFinished',
-        ...(outcome === 'replied' && preview ? { replyPreview: preview } : {}),
-        eventId: `claude:finish:${info.key.sessionId}:${order.turnId}`,
-        key: info.key, turnOrder: order, title: title(current(info) ?? info), cwd: info.cwd, outcome, occurredAtMs,
-      }], 400)
-    }
+    if (order) return order
     await delay(125)
   } while (Date.now() < deadline)
+}
+
+async function finishHook(info: Prompt, outcome: TurnOutcome, occurredAtMs: number, preview?: string) {
+  const title = paneTitle(info.key.sessionId, info.file)
+  const order = await waitForPrompt(info)
+  if (!order) return
+  return sendAssistantEvents(endpoint, [{
+    type: 'turnFinished',
+    ...(outcome === 'replied' && preview ? { replyPreview: preview } : {}),
+    eventId: `claude:finish:${info.key.sessionId}:${order.turnId}`,
+    key: info.key, turnOrder: order, title: title(current(info) ?? info), cwd: info.cwd, outcome, occurredAtMs,
+  }], 400)
 }
 
 async function observeStop(info: Stop) {
@@ -209,7 +213,10 @@ function hook(input: Payload) {
   if (!file) return
   const promptId = input.prompt_id
   if (typeof promptId !== 'string' || !uuid.test(promptId)) return
-  if (input.hook_event_name === 'StopFailure' || input.hook_event_name === 'Interrupt') {
+  if (input.hook_event_name === 'UserPromptSubmit') {
+    // Claude may append the user row only after the hook exits.
+    if (text(input.prompt)) detach({ ...info, file, promptId, kind: 'submit' })
+  } else if (input.hook_event_name === 'StopFailure' || input.hook_event_name === 'Interrupt') {
     detach({ ...info, file, promptId, kind: 'terminal', occurredAtMs: Date.now(),
       outcome: input.hook_event_name === 'Interrupt' ? 'interrupted' : 'failed' })
   } else if (input.hook_event_name === 'Stop') {
@@ -231,6 +238,13 @@ function hook(input: Payload) {
 
 async function observe(payload: Observation) {
   switch (payload.kind) {
+    case 'submit': {
+      const turnOrder = await waitForPrompt(payload)
+      if (!turnOrder) return
+      return sendAssistantEvents(endpoint, [{
+        type: 'promptSubmitted', key: payload.key, turnOrder,
+      }], 400)
+    }
     case 'stop': return observeStop(payload)
     case 'terminal': return finishHook(payload, payload.outcome, payload.occurredAtMs)
     case 'permission': return watchPermission(payload)
