@@ -85,6 +85,20 @@ it('preserves prior Codex events and matches a fresh archive after an append and
   expect(stop()).toBe('legacy')
 })
 
+it('ignores duplicate Codex turn summaries appended after a cumulative snapshot', () => {
+  writeFileSync(file, prefix)
+  const before = archive()
+  appendFileSync(file, JSON.stringify({
+    type: 'turn.completed', timestamp: end,
+    usage: { input_tokens: 8, output_tokens: 4, cached_input_tokens: 2 },
+  }) + '\n')
+  expect(archive()).toMatchObject({
+    session: { tokens_input: 8, tokens_output: 4, tokens_cached: 2 },
+    events: before.events,
+    coverage: { status: 'complete', reconciled_total: 12 },
+  })
+})
+
 it('replays a rewritten Codex prefix and a split record, then detects a counter reset', () => {
   writeFileSync(file, prefix)
   archive()

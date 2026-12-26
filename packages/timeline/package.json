@@ -1,0 +1,26 @@
+{
+  "name": "@ohmyc/timeline",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./writer": "./src/writer.ts",
+    "./ingest": "./src/ingest.ts",
+    "./migrate": "./src/migrate.ts",
+    "./node-sqlite": "./src/node-sqlite.ts",
+    "./schema": "./src/schema.ts",
+    "./tokens": "./src/tokens.ts"
+  },
+  "scripts": {
+    "build": "tsc --noEmit",
+    "test": "vitest run",
+    "test:coverage": "vitest run --coverage"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.0",
+    "@vitest/coverage-v8": "^3.2.4",
+    "typescript": "^5.4.5",
+    "vitest": "^3.2.4"
+  }
+}

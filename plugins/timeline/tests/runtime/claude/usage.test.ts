@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { collectClaudeUsage } from '../../../src/agents/claude/usage'
+import { collectClaudeUsage } from '@ohmyc/timeline'
 
 it('deduplicates snapshots and sums all request cache buckets', () => {
   const row = (id: string, output: number) => ({ type: 'assistant', message: {
