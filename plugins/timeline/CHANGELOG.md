@@ -1,5 +1,13 @@
 # @ohmyc/timeline-plugin
 
+## 2.3.0
+
+### Minor Changes
+
+- 759f587: Bundle history sync, diagnostics, legacy registration and usage-ledger tools
+  with the plugin. Build the Node and Bun runtimes from the same private
+  Timeline workspace, preserving streaming imports and cached token accounting.
+
 ## 2.2.3
 
 ### Patch Changes
