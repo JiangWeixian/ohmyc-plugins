@@ -118,7 +118,7 @@ describe('dist/ingest.mjs (node entry)', () => {
     expect(result.status, result.stderr).toBe(0)
     const skills = readDb(db => db.prepare(
       'SELECT skill_name FROM session_skills WHERE session_id = ? ORDER BY skill_name',
-    ).all(sessionId)).map(row => row.skill_name)
+    ).all(sessionId) as { skill_name: string }[]).map(row => row.skill_name)
     expect(skills).toEqual(raw ? ['attached-skill', 'read-skill'] : ['read-skill'])
   })
 

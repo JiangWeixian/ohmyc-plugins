@@ -5,98 +5,7 @@ import os from "os";
 import path3 from "path";
 import { Database } from "bun:sqlite";
 
-// ../../node_modules/.bun/@ohmyc+timeline@..+..+vendor+ohmyc-timeline-usage-v5-8b84a5e640bd.tgz/node_modules/@ohmyc/timeline/dist/chunk-3DZYXYFD.js
-function totalSessionTokens(session) {
-  return session.tokens_input + session.tokens_output + (session.agent_name === "codex" ? 0 : session.tokens_cached);
-}
-
-// ../../node_modules/.bun/@ohmyc+timeline@..+..+vendor+ohmyc-timeline-usage-v5-8b84a5e640bd.tgz/node_modules/@ohmyc/timeline/dist/chunk-HH4GFJS4.js
-function storeUsageDetails(db, session, details, ingestedAt, carriedTokens) {
-  const insertUsage = db.prepare(`INSERT INTO token_usage_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(source, session_id, event_key) DO UPDATE SET
-    occurred_at=excluded.occurred_at, tokens_input=excluded.tokens_input,
-    tokens_output=excluded.tokens_output, tokens_cached=excluded.tokens_cached,
-    model=excluded.model, ingested_at=excluded.ingested_at`);
-  const clearUsage = db.prepare("DELETE FROM token_usage_events WHERE source=? AND session_id=?");
-  const coverage = db.prepare(`INSERT INTO usage_event_coverage VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(source, session_id) DO UPDATE SET status=excluded.status,
-    reconciled_total=excluded.reconciled_total, updated_at=excluded.updated_at`);
-  const source = session.agent_name ?? "unknown";
-  const total = totalSessionTokens(session);
-  const eventTotal = details.events.reduce((sum, e) => sum + e.tokensInput + e.tokensOutput + e.tokensCached, carriedTokens ?? 0);
-  const status = details.status === "complete" && total !== eventTotal ? "partial" : details.status;
-  if (status === "complete" && carriedTokens === undefined) {
-    clearUsage.run(source, session.session_id);
-  }
-  for (const e of details.events) {
-    if (!Number.isSafeInteger(e.occurredAt) || ![e.tokensInput, e.tokensOutput, e.tokensCached].every((n) => Number.isSafeInteger(n) && n >= 0)) {
-      throw new Error("Invalid usage event");
-    }
-    insertUsage.run(source, session.session_id, e.eventKey, e.occurredAt, e.tokensInput, e.tokensOutput, e.tokensCached, e.model, ingestedAt);
-  }
-  coverage.run(source, session.session_id, status, total, ingestedAt);
-}
-function createWriter(db) {
-  const checkExisting = db.prepare("SELECT 1 FROM sessions WHERE session_id = ?");
-  const upsertSession = db.prepare(`
-    INSERT INTO sessions (
-      session_id, project, agent_name, started_at, ended_at, duration_ms,
-      turns, tokens_input, tokens_output, tokens_cached,
-      summary, summary_source, transcript_path, last_offset, ingested_at, model, token_status
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(session_id) DO UPDATE SET
-      project=excluded.project, agent_name=excluded.agent_name,
-      started_at=excluded.started_at, ended_at=excluded.ended_at,
-      duration_ms=excluded.duration_ms, turns=excluded.turns,
-      tokens_input=excluded.tokens_input, tokens_output=excluded.tokens_output,
-      tokens_cached=excluded.tokens_cached, summary=excluded.summary,
-      summary_source=excluded.summary_source, transcript_path=excluded.transcript_path,
-      last_offset=excluded.last_offset, ingested_at=excluded.ingested_at,
-      model=excluded.model, token_status=excluded.token_status
-  `);
-  const deleteTools = db.prepare("DELETE FROM session_tools WHERE session_id = ?");
-  const insertTool = db.prepare("INSERT OR REPLACE INTO session_tools (session_id, tool_name, call_count) VALUES (?, ?, ?)");
-  const deleteSkills = db.prepare("DELETE FROM session_skills WHERE session_id = ?");
-  const insertSkill = db.prepare("INSERT OR REPLACE INTO session_skills (session_id, skill_name) VALUES (?, ?)");
-  return {
-    writeSession(data, options) {
-      const existingRow = checkExisting.get(data.sessionId);
-      const sessionsInserted = existingRow ? 0 : 1;
-      const sessionsUpdated = existingRow ? 1 : 0;
-      const ingestedAt = Date.now();
-      const transaction = db.transaction(() => {
-        options?.beforeWrite?.(ingestedAt);
-        upsertSession.run(data.sessionId, data.project, data.agentName, data.startedAt, data.endedAt, data.durationMs, data.turns, data.tokensInput, data.tokensOutput, data.tokensCached, data.summary, data.summarySource, data.transcriptPath, data.fileSize, ingestedAt, data.model, data.tokenStatus ?? "legacy");
-        if (data.usageDetails) {
-          storeUsageDetails(db, {
-            session_id: data.sessionId,
-            agent_name: data.agentName,
-            tokens_input: data.tokensInput,
-            tokens_output: data.tokensOutput,
-            tokens_cached: data.tokensCached
-          }, data.usageDetails, ingestedAt, options?.carriedTokens);
-        }
-        deleteTools.run(data.sessionId);
-        for (const tool of data.tools) {
-          insertTool.run(data.sessionId, tool.toolName, tool.callCount);
-        }
-        deleteSkills.run(data.sessionId);
-        for (const skillName of data.skills) {
-          insertSkill.run(data.sessionId, skillName);
-        }
-      });
-      transaction();
-      return {
-        sessionId: data.sessionId,
-        project: data.project,
-        sessionsInserted,
-        sessionsUpdated
-      };
-    }
-  };
-}
-
-// ../../node_modules/.bun/@ohmyc+timeline@..+..+vendor+ohmyc-timeline-usage-v5-8b84a5e640bd.tgz/node_modules/@ohmyc/timeline/dist/chunk-FSXI6P5L.js
+// ../../packages/timeline/src/schema.ts
 var CURRENT_SCHEMA_VERSION = 5;
 var USAGE_SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS token_usage_events (
@@ -172,7 +81,7 @@ var MIGRATIONS = {
   5: USAGE_SCHEMA_SQL
 };
 
-// ../../node_modules/.bun/@ohmyc+timeline@..+..+vendor+ohmyc-timeline-usage-v5-8b84a5e640bd.tgz/node_modules/@ohmyc/timeline/dist/chunk-TYMWVW4H.js
+// ../../packages/timeline/src/migrate.ts
 function migrate(db, options) {
   const apply = db.transaction(() => {
     const targetVersion = options?.currentSchemaVersion ?? CURRENT_SCHEMA_VERSION;
@@ -212,7 +121,103 @@ function migrate(db, options) {
   });
   apply();
 }
+// ../../packages/timeline/src/tokens.ts
+function totalSessionTokens(session) {
+  return session.tokens_input + session.tokens_output + (session.agent_name === "codex" ? 0 : session.tokens_cached);
+}
 
+// ../../packages/timeline/src/usage-storage.ts
+function storeUsageDetails(db, session, details, ingestedAt, carriedTokens) {
+  const insertUsage = db.prepare(`INSERT INTO token_usage_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(source, session_id, event_key) DO UPDATE SET
+    occurred_at=excluded.occurred_at, tokens_input=excluded.tokens_input,
+    tokens_output=excluded.tokens_output, tokens_cached=excluded.tokens_cached,
+    model=excluded.model, ingested_at=excluded.ingested_at`);
+  const clearUsage = db.prepare("DELETE FROM token_usage_events WHERE source=? AND session_id=?");
+  const coverage = db.prepare(`INSERT INTO usage_event_coverage VALUES (?, ?, ?, ?, ?)
+    ON CONFLICT(source, session_id) DO UPDATE SET status=excluded.status,
+    reconciled_total=excluded.reconciled_total, updated_at=excluded.updated_at`);
+  const source = session.agent_name ?? "unknown";
+  const total = totalSessionTokens(session);
+  const eventTotal = details.events.reduce((sum, e) => sum + e.tokensInput + e.tokensOutput + e.tokensCached, carriedTokens ?? 0);
+  const status = details.status === "complete" && total !== eventTotal ? "partial" : details.status;
+  if (status === "complete" && carriedTokens === undefined) {
+    clearUsage.run(source, session.session_id);
+  }
+  for (const e of details.events) {
+    if (!Number.isSafeInteger(e.occurredAt) || ![e.tokensInput, e.tokensOutput, e.tokensCached].every((n) => Number.isSafeInteger(n) && n >= 0)) {
+      throw new Error("Invalid usage event");
+    }
+    insertUsage.run(source, session.session_id, e.eventKey, e.occurredAt, e.tokensInput, e.tokensOutput, e.tokensCached, e.model, ingestedAt);
+  }
+  coverage.run(source, session.session_id, status, total, ingestedAt);
+}
+
+// ../../packages/timeline/src/writer.ts
+function createWriter(db) {
+  const checkExisting = db.prepare("SELECT transcript_path, last_offset FROM sessions WHERE session_id = ?");
+  const upsertSession = db.prepare(`
+    INSERT INTO sessions (
+      session_id, project, agent_name, started_at, ended_at, duration_ms,
+      turns, tokens_input, tokens_output, tokens_cached,
+      summary, summary_source, transcript_path, last_offset, ingested_at, model, token_status
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(session_id) DO UPDATE SET
+      project=excluded.project, agent_name=excluded.agent_name,
+      started_at=excluded.started_at, ended_at=excluded.ended_at,
+      duration_ms=excluded.duration_ms, turns=excluded.turns,
+      tokens_input=excluded.tokens_input, tokens_output=excluded.tokens_output,
+      tokens_cached=excluded.tokens_cached, summary=excluded.summary,
+      summary_source=excluded.summary_source, transcript_path=excluded.transcript_path,
+      last_offset=excluded.last_offset, ingested_at=excluded.ingested_at,
+      model=excluded.model, token_status=excluded.token_status
+  `);
+  const deleteTools = db.prepare("DELETE FROM session_tools WHERE session_id = ?");
+  const insertTool = db.prepare("INSERT OR REPLACE INTO session_tools (session_id, tool_name, call_count) VALUES (?, ?, ?)");
+  const deleteSkills = db.prepare("DELETE FROM session_skills WHERE session_id = ?");
+  const insertSkill = db.prepare("INSERT OR REPLACE INTO session_skills (session_id, skill_name) VALUES (?, ?)");
+  return {
+    writeSession(data, options) {
+      let sessionsInserted = 0;
+      let sessionsUpdated = 0;
+      const transaction = db.transaction(() => {
+        const previous = checkExisting.get(data.sessionId);
+        if (previous?.transcript_path === data.transcriptPath && previous.last_offset > data.fileSize) {
+          return;
+        }
+        sessionsInserted = previous ? 0 : 1;
+        sessionsUpdated = previous ? 1 : 0;
+        const ingestedAt = Date.now();
+        options?.beforeWrite?.(ingestedAt);
+        upsertSession.run(data.sessionId, data.project, data.agentName, data.startedAt, data.endedAt, data.durationMs, data.turns, data.tokensInput, data.tokensOutput, data.tokensCached, data.summary, data.summarySource, data.transcriptPath, data.fileSize, ingestedAt, data.model, data.tokenStatus ?? "legacy");
+        if (data.usageDetails) {
+          storeUsageDetails(db, {
+            session_id: data.sessionId,
+            agent_name: data.agentName,
+            tokens_input: data.tokensInput,
+            tokens_output: data.tokensOutput,
+            tokens_cached: data.tokensCached
+          }, data.usageDetails, ingestedAt, options?.carriedTokens);
+        }
+        deleteTools.run(data.sessionId);
+        for (const tool of data.tools) {
+          insertTool.run(data.sessionId, tool.toolName, tool.callCount);
+        }
+        deleteSkills.run(data.sessionId);
+        for (const skillName of data.skills) {
+          insertSkill.run(data.sessionId, skillName);
+        }
+      });
+      transaction();
+      return {
+        sessionId: data.sessionId,
+        project: data.project,
+        sessionsInserted,
+        sessionsUpdated
+      };
+    }
+  };
+}
 // src/agents/opencode/assistant.ts
 import { createHash, randomUUID } from "crypto";
 import path2 from "path";

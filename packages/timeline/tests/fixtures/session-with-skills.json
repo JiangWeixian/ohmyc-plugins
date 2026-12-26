@@ -1,0 +1,81 @@
+[
+  {
+    "type": "user",
+    "timestamp": "2026-04-30T10:00:00.000Z",
+    "sessionId": "test-session-skills",
+    "message": {
+      "role": "user",
+      "content": "Help me design a settings page"
+    },
+    "cwd": "/home/user/project-c"
+  },
+  {
+    "type": "assistant",
+    "timestamp": "2026-04-30T10:00:04.000Z",
+    "sessionId": "test-session-skills",
+    "message": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_003",
+          "name": "Skill",
+          "input": {
+            "skill": "design-consultation",
+            "args": "Help me design a settings page"
+          },
+          "caller": {
+            "type": "direct"
+          }
+        }
+      ],
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 25,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 15
+      },
+      "stop_reason": "tool_use"
+    },
+    "cwd": "/home/user/project-c"
+  },
+  {
+    "type": "user",
+    "timestamp": "2026-04-30T10:00:06.000Z",
+    "sessionId": "test-session-skills",
+    "message": {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_003",
+          "content": "Launching skill: design-consultation",
+          "is_error": false
+        }
+      ]
+    },
+    "cwd": "/home/user/project-c"
+  },
+  {
+    "type": "assistant",
+    "timestamp": "2026-04-30T10:00:10.000Z",
+    "sessionId": "test-session-skills",
+    "message": {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "text",
+          "text": "I launched the design consultation skill."
+        }
+      ],
+      "usage": {
+        "input_tokens": 8,
+        "output_tokens": 15,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 10
+      },
+      "stop_reason": "end_turn"
+    },
+    "cwd": "/home/user/project-c"
+  }
+]
