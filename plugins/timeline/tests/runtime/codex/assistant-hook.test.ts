@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -13,8 +13,9 @@ import {
 } from 'vitest'
 
 import { frames, turnOrder } from '../../../src/agents/codex/assistant'
+import { markInstallation } from '../managed-install'
 
-const script = path.resolve(import.meta.dirname, '../../../dist/codex/assistant.mjs')
+const script = 'dist/codex/assistant.mjs'
 const TURN = '018bcfe5-6800-7000-8000-000000000002'
 const SESSION = '018bcfe5-6800-7000-8000-000000000001'
 const base = { session_id: SESSION, cwd: '/work/ohmyc', transcript_path: null, model: 'gpt' }
@@ -83,7 +84,7 @@ describe('Codex assistant hook process', () => {
 
   function run(home: string, input: string) {
     return new Promise<{ code: number | null, stdout: string }>((resolve) => {
-      const child = spawn(process.execPath, ['--no-warnings', script], {
+      const child = spawn(process.execPath, ['--no-warnings', path.join(home, 'plugin', script)], {
         env: { PATH: process.env.PATH, HOME: home, OHMYC_HOME: home, CODEX_HOME: path.join(home, 'codex') },
       })
       let stdout = ''
@@ -97,8 +98,9 @@ describe('Codex assistant hook process', () => {
 
   function tempHome() {
     // Short path: Unix socket paths are limited to about 100 bytes.
-    const home = mkdtempSync('/tmp/ohmyc-hook-')
+    const home = realpathSync(mkdtempSync('/tmp/ohmyc-hook-'))
     dirs.push(home)
+    cpSync(path.resolve(import.meta.dirname, '../../..', script), path.join(home, 'plugin', script))
     return home
   }
 
@@ -122,6 +124,21 @@ describe('Codex assistant hook process', () => {
   const submit = { ...base, hook_event_name: 'UserPromptSubmit', turn_id: TURN, prompt: suggestion }
   const event = (hook: string, turn = TURN) => JSON.stringify({ ...base, hook_event_name: hook, turn_id: turn })
   const end = JSON.stringify({ ...base, hook_event_name: 'SessionEnd' })
+
+  it('reports the managed package identity on the start only and ignores invalid markers', async () => {
+    const home = tempHome()
+    const root = path.join(home, 'plugin')
+    const identity = markInstallation(root)
+    const events = await receive(home, event('PreModelRequest'), event('Stop'))
+    expect(events.filter(frame => 'buildId' in frame || 'installationId' in frame)).toEqual([
+      expect.objectContaining({ type: 'turnStarted', ...identity }),
+    ])
+    writeFileSync(path.join(root, '.ohmyc-build.json'), JSON.stringify({ buildId: root }))
+    const unmarked = await receive(home, event('PreModelRequest'))
+    expect(unmarked[1]).toMatchObject({ type: 'turnStarted' })
+    expect(unmarked[1]).not.toHaveProperty('buildId')
+    expect(unmarked[1]).not.toHaveProperty('installationId')
+  })
 
   it('sends the bounded final text on the matching Stop frame only', async () => {
     const next = '018bcfe5-6801-7000-8000-000000000003'

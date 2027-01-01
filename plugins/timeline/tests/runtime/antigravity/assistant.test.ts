@@ -5,6 +5,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { markInstallation } from '../managed-install'
 
 const plugin = path.resolve(import.meta.dirname, '../../..')
 const A = '52e87c55-a3d1-4d18-85f5-01b101021042'
@@ -259,6 +260,52 @@ describe('Antigravity Desktop assistant hooks from the installed manifest', () =
     }
   })
 
+  it('identifies a managed start and sends only the final visible answer once', async () => {
+    const identity = markInstallation(installed)
+    const time = Date.now() - 1000
+    const question = user(1, time, 'private prompt')
+    writeTranscript(transcript(A), question)
+    await listen()
+    await hook(A, 'PreInvocation', 'private prompt')
+    writeTranscript(transcript(A), question,
+      { ...response(2, time + 1), content: 'private plan', tool_calls: [{ name: 'read' }] },
+      { step_index: 3, type: 'TOOL_RESULT', status: 'DONE', content: 'private result' },
+      { ...response(4, time + 2), thinking: 'private thoughts', tool_calls: [], content: '  已完成\n  ' + '🚀'.repeat(180) },
+      { ...response(5, time + 3), type: 'CHECKPOINT', source: 'SYSTEM', content: 'private checkpoint' })
+    await hook(A, 'Stop', 'private prompt', { fullyIdle: false })
+    expect(received).toHaveLength(1)
+    await hook(A, 'Stop', 'private prompt')
+    await hook(A, 'Stop', 'private prompt')
+    expect(received).toMatchObject([
+      { v: 1, type: 'turnStarted', ...identity },
+      { v: 1, type: 'turnFinished', outcome: 'replied', replyPreview: '已完成 ' + '🚀'.repeat(176) },
+    ])
+    expect(received[0]).not.toHaveProperty('replyPreview')
+    expect(received[1]).not.toHaveProperty('buildId')
+    expect(JSON.stringify(received)).not.toMatch(/private |ohmyc-timeline/)
+    expect(readFileSync(path.join(ohmyc, 'assistant-antigravity', A + '.json'), 'utf8')).not.toContain('已完成')
+  })
+
+  it.each([
+    { thinking: 'private thoughts' },
+    { content: '  \n' },
+    { content: 'private plan', tool_calls: [{ name: 'read' }] },
+    { content: 'private result', type: 'TOOL_RESULT' },
+    { content: 'private partial', status: 'RUNNING' },
+    { content: 'private stale', step_index: 0 },
+  ])('keeps the status without earlier text when the last step is ambiguous (%j)', async last => {
+    const time = Date.now() - 1000
+    const question = user(1, time, 'Question')
+    writeTranscript(transcript(A), question)
+    await listen()
+    await hook(A, 'PreInvocation', 'Question')
+    writeTranscript(transcript(A), question, { ...response(2, time + 1), content: 'earlier text' },
+      { ...response(3, time + 2), ...last })
+    await hook(A, 'Stop', 'Question')
+    expect(received).toMatchObject([{ type: 'turnStarted' }, { type: 'turnFinished', outcome: 'replied' }])
+    expect(received[1]).not.toHaveProperty('replyPreview')
+  })
+
   it('pairs a verified side question independently and reports it on its parent row', async () => {
     const time = Date.now() - 1000
     const main = user(1, time, 'Main')
@@ -276,19 +323,19 @@ describe('Antigravity Desktop assistant hooks from the installed manifest', () =
     const fields = { rootConversationId: A.toUpperCase() }
     await hook(A, 'PreInvocation', 'Main')
     await hook(B, 'PreInvocation', 'Side', fields)
-    writeTranscript(transcript(B), side, response(2, time + 1))
+    writeTranscript(transcript(B), side, { ...response(2, time + 1), content: 'Side reply' })
     await hook(B, 'Stop', 'Side', { ...fields, fullyIdle: false })
     await hook(B, 'Stop', 'Side', fields)
     await hook(B, 'Stop', 'Side', fields)
-    writeTranscript(transcript(A), main, response(2, time + 2))
+    writeTranscript(transcript(A), main, { ...response(2, time + 2), content: 'Main reply' })
     await hook(A, 'Stop', 'Main')
     const root = { key: { sessionId: A }, turnOrder: { turnId: 'step:0000000000000001' } }
     const btw = { key: { sessionId: A }, turnOrder: { turnId: `btw:${B}:step:0000000000000001` } }
     expect(received).toMatchObject([
       { ...root, type: 'turnStarted' },
       { ...btw, type: 'turnStarted' },
-      { ...btw, type: 'turnFinished', outcome: 'replied' },
-      { ...root, type: 'turnFinished', outcome: 'replied' },
+      { ...btw, type: 'turnFinished', outcome: 'replied', replyPreview: 'Side reply' },
+      { ...root, type: 'turnFinished', outcome: 'replied', replyPreview: 'Main reply' },
     ])
   })
 
@@ -330,11 +377,14 @@ describe('Antigravity Desktop assistant hooks from the installed manifest', () =
     await hook(B, 'PreInvocation', 'Old prompt')
     await hook(A, 'PreInvocation', 'Native prompt')
     await hook(A, 'Stop', 'Different prompt', { terminationReason: 'ERROR' })
+    writeTranscript(transcript(A), a, { ...response(2, time + 1), content: 'Unfinished' })
     await hook(A, 'Stop', 'Native prompt', { terminationReason: 'ERROR', error: 'native failure' })
     const next = user(3, time + 1, 'Cancel this')
     writeTranscript(transcript(A), a, next)
     await hook(A, 'PreInvocation', 'Cancel this')
+    writeTranscript(transcript(A), a, next, { ...response(4, time + 2), content: 'Unfinished' })
     await hook(A, 'Stop', 'Cancel this', { terminationReason: 'USER_CANCELED' })
+    expect(JSON.stringify(received)).not.toContain('replyPreview')
     expect(received).toMatchObject([
       { type: 'turnStarted', key: { sessionId: A }, turnOrder: { hostStartedAtMs: time } },
       { type: 'turnFinished', key: { sessionId: A }, turnOrder: { hostStartedAtMs: time }, outcome: 'failed' },

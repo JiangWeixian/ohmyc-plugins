@@ -5,7 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { assistantSocketPath, sendAssistantEvents, type TurnOrder, type TurnOutcome } from '../../shared/assistant/wire'
+import { managedInstallation } from '../../shared/assistant/installation'
+import { assistantSocketPath, replyPreview, sendAssistantEvents, type TurnOrder, type TurnOutcome } from '../../shared/assistant/wire'
 import { object } from '../../shared/payload'
 import { withSessionLock } from '../../shared/collectors/lock'
 import { isStepIndex, promptDetails } from './transcript'
@@ -30,6 +31,13 @@ function stopOutcome(hook: Record<string, unknown>): TurnOutcome | undefined {
   }
 }
 
+function finalReply(step: Record<string, unknown> | undefined, promptIndex: number) {
+  if (step?.type !== 'PLANNER_RESPONSE' || step.source !== 'MODEL' || step.status !== 'DONE'
+    || !isStepIndex(step.step_index) || step.step_index <= promptIndex) return
+  if (step.tool_calls !== undefined && (!Array.isArray(step.tool_calls) || step.tool_calls.length)) return
+  return replyPreview(step.content)
+}
+
 async function latestPrompt(transcript: string) {
   const file = await open(transcript, constants.O_RDONLY | constants.O_NONBLOCK)
   try {
@@ -42,10 +50,13 @@ async function latestPrompt(transcript: string) {
     const lines = bytes.subarray(0, bytesRead).toString('utf8').split('\n')
     if (offset > 0) lines.shift()
     let hasResponse = false
+    let lastStep: Record<string, unknown> | undefined
     for (const line of lines.reverse()) {
       if (!line.trim()) continue
       const step = object(JSON.parse(line))
-      if (step?.status !== 'DONE') continue
+      if (!step) return
+      if (step.type !== 'CHECKPOINT' || step.source !== 'SYSTEM') lastStep ??= step
+      if (step.status !== 'DONE') continue
       if (step.type === 'PLANNER_RESPONSE' && step.source === 'MODEL') hasResponse = true
       if (step.type !== 'USER_INPUT' || step.source !== 'USER_EXPLICIT') continue
       if (!isStepIndex(step.step_index) || typeof step.created_at !== 'string' || typeof step.content !== 'string') return
@@ -55,6 +66,7 @@ async function latestPrompt(transcript: string) {
         order: { hostStartedAtMs, turnId: `step:${String(step.step_index).padStart(16, '0')}` },
         prompt: promptDetails(step.content).prompt.trim(),
         hasResponse,
+        preview: finalReply(lastStep, step.step_index),
       }
     }
   } finally {
@@ -192,7 +204,8 @@ export async function reportAntigravityTurn(input: unknown, home: string, observ
       type, eventId: `antigravity:${type}:${sessionId}:${hostStartedAtMs}:${turnId}`,
       key: { agent: 'antigravity', sessionId: root }, turnOrder,
       occurredAtMs: starting ? hostStartedAtMs : observedAt,
-      ...(outcome ? { outcome } : {}),
+      ...(outcome ? { outcome } : managedInstallation(new URL('../', import.meta.url))),
+      ...(outcome === 'replied' && latest.preview ? { replyPreview: latest.preview } : {}),
     }], 150)
   })
 }

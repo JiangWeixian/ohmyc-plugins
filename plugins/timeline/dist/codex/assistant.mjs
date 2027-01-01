@@ -1,9 +1,30 @@
 #!/usr/bin/env node
 
 // src/agents/codex/assistant.ts
-import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync as readFileSync2, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join as join2 } from "node:path";
 import { pathToFileURL } from "node:url";
+
+// src/shared/assistant/installation.ts
+import { createHash } from "node:crypto";
+import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
+function managedInstallation(root) {
+  try {
+    const marker = new URL(".ohmyc-build.json", root);
+    const file = lstatSync(marker, { throwIfNoEntry: false });
+    if (!file?.isFile() || file.size > 1024) return;
+    const buildId = JSON.parse(readFileSync(marker, "utf8"))?.buildId;
+    if (typeof buildId !== "string" || !/^[A-Za-z0-9._:+-]{1,128}$/.test(buildId)) return;
+    const directory = realpathSync(root);
+    const { dev, ino } = statSync(directory, { bigint: true });
+    const installationId = createHash("sha256").update(`${directory}
+${dev}
+${ino}`).digest("hex");
+    return { buildId, installationId };
+  } catch {
+    return void 0;
+  }
+}
 
 // src/shared/assistant/wire.ts
 import { createConnection } from "node:net";
@@ -119,7 +140,7 @@ function frames(input, now, title = "") {
     type: outcome ? "turnFinished" : "turnStarted",
     eventId: `codex:${outcome ? hook : "start"}:${order.turnId}`,
     turnOrder: order,
-    ...outcome ? { outcome } : {},
+    ...outcome ? { outcome } : managedInstallation(new URL("../../", import.meta.url)),
     ...preview ? { replyPreview: preview } : {},
     ...base
   }];
@@ -142,7 +163,7 @@ function skipSuggestion(payload) {
       return true;
     }
     if (!existsSync(file)) return false;
-    const state = object(JSON.parse(readFileSync(file, "utf8")));
+    const state = object(JSON.parse(readFileSync2(file, "utf8")));
     if (!state) return false;
     if (hook === "SessionEnd" || hook === "SessionStart") {
       unlinkSync(file);

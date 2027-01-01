@@ -1,4 +1,5 @@
 import { createConnection, type Socket } from 'node:net'
+import type { Installation } from '../../shared/assistant/installation'
 import { assistantSocketPath, encodeAssistantFrame, type TurnOrder, type TurnOutcome } from '../../shared/assistant/wire'
 import type { TmuxLocator } from '../../shared/assistant/tmux'
 
@@ -17,7 +18,7 @@ type TurnEvent = SessionEvent & { turnOrder: TurnOrder; title?: string; cwd: str
 export type Locator = { kind: 'none' | 'attached' } | TmuxLocator
 
 export type AssistantEvent =
-  | ({ type: 'turnStarted' } & TurnEvent)
+  | ({ type: 'turnStarted' } & TurnEvent & Partial<Installation>)
   | ({ type: 'turnFinished'; outcome: TurnOutcome; replyPreview?: string } & TurnEvent)
   | ({ type: 'metadataUpdated'; title: string } & SessionEvent)
   | ({ type: 'approvalRequested'; eventId: string; sourceId: string } & PendingApproval)
