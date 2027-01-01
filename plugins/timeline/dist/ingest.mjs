@@ -1397,7 +1397,7 @@ var cac = (name = "") => new CAC(name);
 
 // src/ingest.ts
 import { spawnSync } from "node:child_process";
-import { lstatSync as lstatSync5 } from "node:fs";
+import { lstatSync as lstatSync6 } from "node:fs";
 import os7 from "node:os";
 import path13 from "node:path";
 
@@ -2932,10 +2932,37 @@ import path11 from "node:path";
 import { setTimeout as delay2 } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 
+// src/shared/assistant/installation.ts
+import { createHash as createHash4 } from "node:crypto";
+import { lstatSync as lstatSync4, readFileSync as readFileSync5, realpathSync as realpathSync3, statSync as statSync2 } from "node:fs";
+function managedInstallation(root) {
+  try {
+    const marker = new URL(".ohmyc-build.json", root);
+    const file = lstatSync4(marker, { throwIfNoEntry: false });
+    if (!file?.isFile() || file.size > 1024) return;
+    const buildId = JSON.parse(readFileSync5(marker, "utf8"))?.buildId;
+    if (typeof buildId !== "string" || !/^[A-Za-z0-9._:+-]{1,128}$/.test(buildId)) return;
+    const directory = realpathSync3(root);
+    const { dev, ino } = statSync2(directory, { bigint: true });
+    const installationId = createHash4("sha256").update(`${directory}
+${dev}
+${ino}`).digest("hex");
+    return { buildId, installationId };
+  } catch {
+    return void 0;
+  }
+}
+
 // src/shared/assistant/wire.ts
 import { createConnection } from "node:net";
 import { homedir as homedir5 } from "node:os";
 import path8 from "node:path";
+function replyPreview(value) {
+  if (typeof value !== "string") return;
+  const line = value.trim().replace(/\s+/gu, " ");
+  const preview = line.match(/^.{1,180}/u)?.[0].trimEnd();
+  if (preview && !/[\uD800-\uDFFF]/u.test(preview)) return preview;
+}
 function assistantSocketPath(home = process.env.OHMYC_HOME) {
   return path8.join(home || path8.join(homedir5(), ".config", "ohmyc"), "assistant-events.sock");
 }
@@ -2957,12 +2984,12 @@ function sendAssistantEvents(socketPath, events, timeoutMs) {
 }
 
 // src/shared/collectors/lock.ts
-import { createHash as createHash4, randomUUID } from "node:crypto";
+import { createHash as createHash5, randomUUID } from "node:crypto";
 import { link, mkdir, readFile as readFile5, unlink, writeFile } from "node:fs/promises";
 import path9 from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 function lockPath(home, key) {
-  return path9.join(home, "collectors", createHash4("sha256").update(key).digest("hex"), "lock");
+  return path9.join(home, "collectors", createHash5("sha256").update(key).digest("hex"), "lock");
 }
 async function readLock(filePath) {
   let raw;
@@ -3173,6 +3200,11 @@ function stopOutcome(hook) {
       return "interrupted";
   }
 }
+function finalReply(step, promptIndex) {
+  if (step?.type !== "PLANNER_RESPONSE" || step.source !== "MODEL" || step.status !== "DONE" || !isStepIndex(step.step_index) || step.step_index <= promptIndex) return;
+  if (step.tool_calls !== void 0 && (!Array.isArray(step.tool_calls) || step.tool_calls.length)) return;
+  return replyPreview(step.content);
+}
 async function latestPrompt(transcript) {
   const file = await open(transcript, constants2.O_RDONLY | constants2.O_NONBLOCK);
   try {
@@ -3185,10 +3217,12 @@ async function latestPrompt(transcript) {
     const lines = bytes.subarray(0, bytesRead).toString("utf8").split("\n");
     if (offset > 0) lines.shift();
     let hasResponse = false;
+    let lastStep;
     for (const line of lines.reverse()) {
       if (!line.trim()) continue;
-      const step = object2(JSON.parse(line));
-      if (step?.status !== "DONE") continue;
+      const step = object2(JSON.parse(line)) ?? {};
+      if (step.type !== "CHECKPOINT" || step.source !== "SYSTEM") lastStep ??= step;
+      if (step.status !== "DONE") continue;
       if (step.type === "PLANNER_RESPONSE" && step.source === "MODEL") hasResponse = true;
       if (step.type !== "USER_INPUT" || step.source !== "USER_EXPLICIT") continue;
       if (!isStepIndex(step.step_index) || typeof step.created_at !== "string" || typeof step.content !== "string") return;
@@ -3197,7 +3231,8 @@ async function latestPrompt(transcript) {
       return {
         order: { hostStartedAtMs, turnId: `step:${String(step.step_index).padStart(16, "0")}` },
         prompt: promptDetails(step.content).prompt.trim(),
-        hasResponse
+        hasResponse,
+        preview: finalReply(lastStep, step.step_index)
       };
     }
   } finally {
@@ -3322,7 +3357,8 @@ async function reportAntigravityTurn(input, home, observedAt) {
       key: { agent: "antigravity", sessionId: root },
       turnOrder,
       occurredAtMs: starting ? hostStartedAtMs : observedAt,
-      ...outcome ? { outcome } : {}
+      ...outcome ? { outcome } : managedInstallation(new URL("../", import.meta.url)),
+      ...outcome === "replied" && latest.preview ? { replyPreview: latest.preview } : {}
     }], 150);
   });
 }
@@ -3393,13 +3429,13 @@ var antigravityTitles = (sessions) => sqliteTitles(
 );
 
 // src/shared/transcript.ts
-import { createHash as createHash5 } from "node:crypto";
-import { closeSync as closeSync3, lstatSync as lstatSync4, openSync as openSync3, readSync as readSync3 } from "node:fs";
+import { createHash as createHash6 } from "node:crypto";
+import { closeSync as closeSync3, lstatSync as lstatSync5, openSync as openSync3, readSync as readSync3 } from "node:fs";
 var LARGE_TRANSCRIPT = 8 * 1024 * 1024;
 var staleTranscript = new Error("Transcript changed during ingest");
 function fingerprint(file, offset) {
   const block = Buffer.allocUnsafe(4096);
-  const hash = createHash5("sha256");
+  const hash = createHash6("sha256");
   const fd = openSync3(file, "r");
   try {
     for (const start of [0, offset - block.length]) {
@@ -3428,7 +3464,7 @@ function discardCursor(db, id) {
   db.prepare("DELETE FROM meta WHERE key = ?").run("jsonl:1:" + id);
 }
 function transcriptCursor(db, id, file, agent, preserveJq) {
-  const stat4 = lstatSync4(file);
+  const stat4 = lstatSync5(file);
   if (!stat4.isFile() || stat4.size < LARGE_TRANSCRIPT) return;
   const key = "jsonl:1:" + id;
   const version = db.prepare("SELECT ingested_at FROM sessions WHERE session_id = ?");
@@ -3477,7 +3513,7 @@ function transcriptCursor(db, id, file, agent, preserveJq) {
       return {
         carriedTokens: carried && carried.tokensInput + carried.tokensOutput + (agent === "codex" ? 0 : carried.tokensCached),
         beforeWrite(ingestedAt) {
-          const latest = lstatSync4(file);
+          const latest = lstatSync5(file);
           if (current() !== original || stat4.dev !== latest.dev || stat4.ino !== latest.ino || stat4.size !== latest.size || stat4.mtimeMs !== latest.mtimeMs) throw staleTranscript;
           const next = complete && stamp(data, ingestedAt);
           if (next) db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)").run(key, next + stat4.mtimeMs);
@@ -3489,7 +3525,7 @@ function transcriptCursor(db, id, file, agent, preserveJq) {
 }
 
 // src/shared/collectors/journal.ts
-import { createHash as createHash6, randomUUID as randomUUID3 } from "node:crypto";
+import { createHash as createHash7, randomUUID as randomUUID3 } from "node:crypto";
 import { link as link2, mkdir as mkdir3, open as open2, readdir as readdir3, readFile as readFile8, rename as rename2, unlink as unlink3 } from "node:fs/promises";
 import path12 from "node:path";
 
@@ -3675,7 +3711,7 @@ function toSnapshot(state) {
 
 // src/shared/collectors/journal.ts
 function legacyDirectory(home, key) {
-  return path12.join(home, "collectors", createHash6("sha256").update(key).digest("hex"));
+  return path12.join(home, "collectors", createHash7("sha256").update(key).digest("hex"));
 }
 function collectorDirectory(home, key) {
   const host = hostOf(key);
@@ -4076,7 +4112,7 @@ async function archiveLargeStop(input) {
     const projects = path13.join(AGENT_HOME || path13.join(os7.homedir(), ".claude"), "projects");
     if (path13.dirname(path13.dirname(file)) !== projects || path13.basename(file) !== id + ".jsonl") return false;
   }
-  const stat4 = lstatSync5(file, { throwIfNoEntry: false });
+  const stat4 = lstatSync6(file, { throwIfNoEntry: false });
   if (!stat4?.isFile() || stat4.size < LARGE_TRANSCRIPT) return false;
   if (spawnSync("jq", ["-n", "empty"], { stdio: "ignore" }).status !== 0) return false;
   return runDiskMode(id, file, PLUGIN_ROOT ? "codex" : "claude", true);

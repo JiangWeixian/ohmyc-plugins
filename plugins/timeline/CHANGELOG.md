@@ -4,6 +4,9 @@
 
 ### Minor Changes
 
+- e866c30: Show the final visible Antigravity Desktop reply in the OhMyC assistant
+  after a successful turn. Managed Codex, OpenCode v2, and Antigravity
+  Desktop plugins report their build and installation IDs when a turn starts.
 - 759f587: Bundle history sync, diagnostics, legacy registration and usage-ledger tools
   with the plugin. Build the Node and Bun runtimes from the same private
   Timeline workspace, preserving streaming imports and cached token accounting.
