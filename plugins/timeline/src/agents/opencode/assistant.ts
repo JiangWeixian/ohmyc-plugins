@@ -1,9 +1,12 @@
 import type { Plugin } from '@opencode/plugin'
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
+import { managedInstallation } from '../../shared/assistant/installation'
 import { replyPreview, type TurnOrder } from '../../shared/assistant/wire'
 import { connectAssistantSocket, opencodeKey, type AssistantEvent, type PendingApproval } from './assistant-wire'
 import { renamedRootTitle } from './title'
+
+const installation = managedInstallation(new URL('../', import.meta.url))
 
 type Context = Pick<Plugin.Context, 'location' | 'session' | 'event' | 'permission' | 'storage'>
 type Event = Plugin.Context['event'] extends { subscribe: (...args: never[]) => AsyncIterable<infer T> } ? T : never
@@ -226,7 +229,7 @@ export function createOpenCodeAssistant(ctx: Context, options: {
       const order = { hostStartedAtMs: occurredAtMs, turnId: `${String(seq).padStart(16, '0')}:${event.id}` }
       const turn = { order, seq, finished: false }
       remember(turns, sessionID, turn)
-      wire.send({ ...base, type: 'turnStarted', turnOrder: order })
+      wire.send({ ...base, ...installation, type: 'turnStarted', turnOrder: order })
       await store(storageKey, turn)
     } else if (previous && !previous.finished) {
       const turn = { ...previous, seq, finished: true }

@@ -6,6 +6,7 @@
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { managedInstallation } from '../../shared/assistant/installation'
 import { assistantSocketPath, replyPreview, sendAssistantEvents, type TurnOrder } from '../../shared/assistant/wire'
 import { object, type Payload } from '../../shared/payload'
 import { readCodexThreads } from './threads'
@@ -68,7 +69,7 @@ export function frames(input: unknown, now: number, title = '') {
     type: outcome ? 'turnFinished' : 'turnStarted',
     eventId: `codex:${outcome ? hook : 'start'}:${order.turnId}`,
     turnOrder: order,
-    ...(outcome ? { outcome } : {}),
+    ...(outcome ? { outcome } : managedInstallation(new URL('../../', import.meta.url))),
     ...(preview ? { replyPreview: preview } : {}),
     ...base,
   }]

@@ -1,11 +1,13 @@
+import { execFileSync } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { cp, mkdtemp, rm } from 'node:fs/promises'
 import { createServer, type Server, type Socket } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createOpenCodeAssistant } from '../../../src/agents/opencode/assistant'
 import type { AssistantEvent } from '../../../src/agents/opencode/assistant-wire'
+import { markInstallation } from '../managed-install'
 
 type Frame = AssistantEvent & { v: number }
 const dirs: string[] = []
@@ -107,6 +109,25 @@ async function fixture(socketPath?: string, saved = new Map<string, unknown>()) 
 }
 
 describe('OpenCode assistant transport and projection', () => {
+  it('identifies the managed Bun runtime only on a live start and retains the final preview', async () => {
+    const home = await mkdtemp(path.join(tmpdir(), 'oc-'))
+    dirs.push(home)
+    const root = path.join(home, 'plugin directory')
+    for (const file of ['index.js', 'dist/index.js']) {
+      await cp(path.resolve(import.meta.dirname, '../../..', file), path.join(root, file))
+    }
+    const identity = markInstallation(root)
+    const frames = JSON.parse(execFileSync('bun', [path.join(import.meta.dirname, 'assistant-worker.ts')], {
+      cwd: root, encoding: 'utf8', timeout: 5000, env: { PATH: process.env.PATH, HOME: home, OHMYC_HOME: home },
+    }))
+    expect(frames).toMatchObject([
+      { type: 'syncPendingApprovals' },
+      { type: 'turnStarted', ...identity },
+      { type: 'turnFinished', outcome: 'replied', replyPreview: 'Final answer' },
+    ])
+    for (const frame of [frames[0], frames[2]]) expect(frame).not.toHaveProperty('buildId')
+  })
+
   it('pairs only live final-step text with the same root execution without saving it', async () => {
     const f = await fixture()
     await f.listen()

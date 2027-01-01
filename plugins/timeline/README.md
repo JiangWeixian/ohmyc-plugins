@@ -57,11 +57,14 @@ Install the plugin in the agent you use, then run a session normally. The plugin
 
 Set `OHMYC_HOME` before starting the agent if you want the database somewhere else.
 
-The desktop assistant can show a preview of a successful reply from Codex,
-interactive Claude Code, or OpenCode v2. Timeline sends up to 180 Unicode
-code points of final text over the local assistant socket when it can match
-the reply to the current turn. It does not save previews or load past replies.
-Antigravity reports completion without a preview.
+The desktop assistant can preview a successful reply from Codex, interactive
+Claude Code, OpenCode v2, or Antigravity Desktop. Timeline sends up to 180
+Unicode code points of final text over the local assistant socket when it can
+match the reply to the current turn. It does not save previews or load past replies.
+
+When OhMyC manages the plugin for Codex, OpenCode v2, or Antigravity Desktop,
+Timeline includes the build ID and a hash identifying the installation in
+the turn start event. OhMyC uses these IDs to confirm which copy ran.
 
 ## Installation
 
@@ -266,11 +269,11 @@ Skills. Skill collection uses explicit slash command metadata and successful
 from completed model and checkpoint steps in the transcript. Usage is assigned
 to the time of each step.
 
-On Antigravity Desktop 2.38 or later, the Timeline plugin also sends live
-main-conversation turn starts and results to the OhMyC assistant through
-`$OHMYC_HOME/assistant-events.sock`. The hook pairs a fresh, explicit
-user prompt with the host's final idle Stop and reports replies, failures, or
-cancellations. If another configured Stop hook can continue execution,
+On Antigravity Desktop 2.38 or later, Timeline sends live turn starts and
+results to the OhMyC assistant through `$OHMYC_HOME/assistant-events.sock`.
+The hook pairs each prompt with the final idle Stop in that conversation.
+It tracks side questions separately. Only a successful Stop with visible
+final text can include a preview. If another configured Stop hook can continue execution,
 Timeline skips assistant notices for that conversation. Timeline keeps
 archiving statistics when the assistant is offline. Antigravity's hooks do
 not expose a paired approval request and resolution.

@@ -219,8 +219,31 @@ function createWriter(db) {
   };
 }
 // src/agents/opencode/assistant.ts
-import { createHash, randomUUID } from "crypto";
+import { createHash as createHash2, randomUUID } from "crypto";
 import path2 from "path";
+
+// src/shared/assistant/installation.ts
+import { createHash } from "crypto";
+import { lstatSync, readFileSync, realpathSync, statSync } from "fs";
+function managedInstallation(root) {
+  try {
+    const marker = new URL(".ohmyc-build.json", root);
+    const file = lstatSync(marker, { throwIfNoEntry: false });
+    if (!file?.isFile() || file.size > 1024)
+      return;
+    const buildId = JSON.parse(readFileSync(marker, "utf8"))?.buildId;
+    if (typeof buildId !== "string" || !/^[A-Za-z0-9._:+-]{1,128}$/.test(buildId))
+      return;
+    const directory = realpathSync(root);
+    const { dev, ino } = statSync(directory, { bigint: true });
+    const installationId = createHash("sha256").update(`${directory}
+${dev}
+${ino}`).digest("hex");
+    return { buildId, installationId };
+  } catch {
+    return;
+  }
+}
 
 // src/shared/assistant/wire.ts
 import { homedir } from "os";
@@ -350,6 +373,7 @@ async function renamedRootTitle(ctx, sessionID) {
 }
 
 // src/agents/opencode/assistant.ts
+var installation = managedInstallation(new URL("../", import.meta.url));
 var serverID = randomUUID();
 function knownRequests(raw) {
   const known = new Map;
@@ -374,7 +398,7 @@ function storedTurn(raw) {
   return { order: { turnId: order.turnId, hostStartedAtMs: order.hostStartedAtMs }, seq: raw.seq, finished: raw.finished };
 }
 function createOpenCodeAssistant(ctx, options) {
-  const scope = createHash("sha256").update(JSON.stringify([ctx.location.directory, ctx.location.workspaceID])).digest("hex").slice(0, 24);
+  const scope = createHash2("sha256").update(JSON.stringify([ctx.location.directory, ctx.location.workspaceID])).digest("hex").slice(0, 24);
   const sourceId = `opencode:${serverID}:${scope}`;
   const requestsKey = `assistant.requests.${scope}`;
   const controller = new AbortController;
@@ -581,7 +605,7 @@ function createOpenCodeAssistant(ctx, options) {
       const order = { hostStartedAtMs: occurredAtMs, turnId: `${String(seq).padStart(16, "0")}:${event.id}` };
       const turn = { order, seq, finished: false };
       remember(turns, sessionID, turn);
-      wire.send({ ...base, type: "turnStarted", turnOrder: order });
+      wire.send({ ...base, ...installation, type: "turnStarted", turnOrder: order });
       await store(storageKey, turn);
     } else if (previous && !previous.finished) {
       const turn = { ...previous, seq, finished: true };
